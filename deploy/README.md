@@ -89,10 +89,11 @@ node scripts/discover.js            # or: node test.js --discover
 
 It lists every XHR/fetch answer of the home page that is JSON and larger than 20 KB - path, method,
 size and top-level shape (array length or object keys) - largest first, and prints a ready-made
-`curl` line for the first one. `--min-kb 5` lowers the threshold; `--wait-ms 20000` waits longer for
-data the page loads late. When nothing JSON shows up, its notes say whether the page gets its data
-another way (React Server Components data, or embedded in the HTML). Only GET endpoints under
-`TARGET_API_BASE` can be served.
+`curl` line for the first one. `--path /sports` loads another page of the site instead; `--min-kb 0`
+lists every JSON answer, small ones included; `--wait-ms 20000` waits longer for data the page loads
+late. When nothing JSON shows up, its notes say whether the page gets its data another way (React
+Server Components data, or embedded in the HTML). Only GET endpoints under `TARGET_API_BASE` can be
+served.
 
 **2. Try it through the proxy** with that `curl` line, or with the end-to-end checks:
 
@@ -105,15 +106,37 @@ The proxy passes the endpoint's JSON through as it is; parsing it is up to the c
 **3. Give it a cache rule** in `proxy.env`, then restart:
 
 ```ini
-CACHE_SPORTS_PREFIX=/api/sports/    # the start of the endpoint's path, without the ?query
-CACHE_SPORTS_TTL_MS=10000           # reuse a response this long
-CACHE_SPORTS_STALE_MS=120000        # and serve it this much longer while upstream fails (X-Cache: STALE)
+CACHE_SPORTS_PREFIX=/api/sports/fixtures    # the start of the endpoint's path, without the ?query
+CACHE_SPORTS_TTL_MS=10000                   # reuse a response this long
+CACHE_SPORTS_STALE_MS=120000                # and serve it this much longer while upstream fails (X-Cache: STALE)
 ```
 
 The prefix is compared with the `?endpoint=` path without its query string, so `?locale=` and
 `?device=` variants all fall under the rule (each variant is still cached separately). `GET /health`
 lists the active rules under `cache.rules`, and a repeated call answers `X-Cache: HIT`. Endpoints
 without a rule are never cached; rules for more endpoints go in `CACHE_RULES` in `proxy.js`.
+
+### narobet.bet's endpoints
+
+Found with discovery on 2026-12-10. Scheduled matches and match results come from the same endpoint,
+picked by `status`; both answer `{ fixtures: [...], pagination: { page, limit, total, totalPages } }`,
+and every fixture has `homeTeam`, `awayTeam`, `league`, `status`, `kickoffAt`, `homeScore`,
+`awayScore`, `minute` and `odds` (scores are `null` until kickoff).
+
+| Data | `?endpoint=` value |
+|---|---|
+| Scheduled matches | `/api/sports/fixtures?status=SCHEDULED&limit=500&date=2026-12-10&sportSlug=football` |
+| Match results | `/api/sports/fixtures?status=FINISHED&limit=500&date=2026-12-09&sportSlug=football` |
+| Matches in play | `/api/sports/live` (no cache rule: every call goes upstream) |
+
+`CACHE_SPORTS_PREFIX=/api/sports/fixtures` covers both lists, every day and sport. `date` is a
+calendar day in local time, not UTC: at 23:13 UTC on 9 December the site asked for 2026-12-10.
+URL-encode the whole `?endpoint=` value (`encodeURIComponent`) - unencoded, everything after its first
+`&` is read as a parameter of the proxy's own and never reaches narobet.bet:
+
+```bash
+curl -s "127.0.0.1:8080/api/fetch?endpoint=%2Fapi%2Fsports%2Ffixtures%3Fstatus%3DFINISHED%26limit%3D500%26date%3D2026-12-09%26sportSlug%3Dfootball"
+```
 
 ---
 

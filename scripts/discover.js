@@ -1,8 +1,9 @@
-// Lists the JSON endpoints the target's home page loads, so you can pick the one to serve through
+// Lists the JSON endpoints a page of the target loads, so you can pick the one to serve through
 // /api/fetch (deploy/README.md, "Changing target"):
 //
 //   node scripts/discover.js                   loads TARGET_ORIGIN + TARGET_HOME_PATH (from proxy.env) once in Chrome
-//   node scripts/discover.js --min-kb 5        list JSON answers over 5 KB (default 20)
+//   node scripts/discover.js --path /sports    another page of the site instead (e.g. where it shows results)
+//   node scripts/discover.js --min-kb 5        list JSON answers over 5 KB (default 20; 0 lists them all)
 //   node scripts/discover.js --wait-ms 15000   keep listening this long after the page has loaded (default 8000)
 //   node scripts/discover.js --json            the result as JSON on stdout (the report goes to stderr)
 //
@@ -19,9 +20,15 @@ const { TARGET_ORIGIN, TARGET_HOME_URL, TARGET_API_BASE, CHROME_PATH, CHROME_EXT
 
 const args = process.argv.slice(2);
 if (args.includes('--help') || args.includes('-h')) {
-    console.log('usage: node scripts/discover.js [--min-kb 20] [--wait-ms 8000] [--json]');
+    console.log('usage: node scripts/discover.js [--path /page] [--min-kb 20] [--wait-ms 8000] [--json]');
     process.exit(0);
 }
+const pathArg = args.includes('--path') ? (args[args.indexOf('--path') + 1] ?? '') : null;
+if (pathArg !== null && !/^\/(?!\/)[^\s\\]*$/.test(pathArg)) {
+    console.error('--path needs a path on the site starting with a single "/", e.g. --path /sports');
+    process.exit(2);
+}
+const PAGE_URL = pathArg === null ? TARGET_HOME_URL : new URL(pathArg, TARGET_ORIGIN).href;
 const numberArg = (name, fallback) => {
     const i = args.indexOf(`--${name}`);
     if (i === -1) return fallback;
@@ -120,9 +127,9 @@ async function discover(browser) {
 
     let response;
     try {
-        response = await page.goto(TARGET_HOME_URL, { waitUntil: 'networkidle2', timeout: REQUEST_TIMEOUT_MS });
+        response = await page.goto(PAGE_URL, { waitUntil: 'networkidle2', timeout: REQUEST_TIMEOUT_MS });
     } catch (err) {
-        throw new Error(`could not load ${TARGET_HOME_URL}: ${err.message}`);
+        throw new Error(`could not load ${PAGE_URL}: ${err.message}`);
     }
     const challenge = isChallengeTitle(await page.title().catch(() => ''));
     if (challenge) {
@@ -153,7 +160,7 @@ async function discover(browser) {
     });
     const strip = ({ json, ...a }) => a;
     return {
-        target: TARGET_HOME_URL,
+        target: PAGE_URL,
         apiBase: TARGET_API_BASE,
         minBytes: MIN_BYTES,
         page: { status: response?.status() ?? null, title, challenge },
@@ -211,7 +218,7 @@ function report({ candidates, otherLarge, embedded }) {
 // ---------------------------------------------------------------------------
 
 async function main() {
-    say(`Discovering JSON endpoints on ${TARGET_HOME_URL}`);
+    say(`Discovering JSON endpoints on ${PAGE_URL}`);
     say(`  XHR/fetch answers that are JSON and over ${kb(MIN_BYTES)}; /api/fetch reaches those under ${TARGET_API_BASE}`);
     const browser = await puppeteer.launch({
         headless: true,

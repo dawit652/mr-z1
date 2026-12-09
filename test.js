@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startMockUpstream } from './test/support/mock-upstream.js';
+import { PAGE_CALLS, startMockUpstream } from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -28,10 +28,13 @@ const DISCOVER = ARGS.includes('--discover');
 const QUICK = ARGS.includes('--quick');
 const CLIENT_TIMEOUT_MS = 60_000; // longer than the proxy's own 45s so we see its 504, not ours
 
-// The fake site's API (test/support/mock-upstream.js). Mock instances give MOCK_SPORTS_PREFIX a cache rule.
-const MOCK_CASES = ['/api/sports/matches?locale=en', '/api/sports/events?locale=en'];
-const MOCK_SPORTS_PREFIX = '/api/sports/';
-const MOCK_CACHE_ENDPOINT = '/api/sports/matches?locale=en';
+// The fake site's API (test/support/mock-upstream.js) has narobet.bet's fixtures endpoint: scheduled matches,
+// and results with status=FINISHED. Mock instances give it a cache rule (CACHE_SPORTS_PREFIX), as proxy.env does.
+const MOCK_FIXTURES = '/api/sports/fixtures?status=SCHEDULED&limit=20&date=2026-12-10&sportSlug=football';
+const MOCK_RESULTS = '/api/sports/fixtures?status=FINISHED&limit=20&date=2026-12-09&sportSlug=football';
+const MOCK_CASES = [MOCK_FIXTURES, MOCK_RESULTS, '/api/sports/live'];
+const MOCK_SPORTS_PREFIX = '/api/sports/fixtures';
+const MOCK_CACHE_ENDPOINT = MOCK_FIXTURES;
 
 let failures = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -331,9 +334,13 @@ async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl })
         `/health target: sessions load ${health.target?.homeUrl}, API base ${health.target?.apiBase}`);
     await checkEndpoints(c, MOCK_CASES);
     const seen = await observedEndpoints(c);
-    check(MOCK_CASES.every((e) => seen.includes(e)), `/api/observed lists the page's own API calls with their ?endpoint= (${seen.join(', ')})`);
+    check(PAGE_CALLS.every((e) => seen.includes(e)), `/api/observed lists the page's own API calls with their ?endpoint= (${seen.join(', ')})`);
+    const results = await c.api(MOCK_RESULTS);
+    const finished = results.body?.fixtures ?? [];
+    check(results.status === 200 && finished.length === 20 && finished.every((f) => f.status === 'FINISHED' && Number.isInteger(f.homeScore) && Number.isInteger(f.awayScore)),
+        `match results (status=FINISHED) come through as the API sent them: ${finished.length} fixtures with scores`);
     await checkCache(c, MOCK_CACHE_ENDPOINT);
-    const otherQuery = MOCK_CACHE_ENDPOINT.replace('locale=en', 'locale=am');
+    const otherQuery = MOCK_CACHE_ENDPOINT.replace('status=SCHEDULED', 'status=FINISHED');
     const first = await c.api(otherQuery);
     const again = await c.api(otherQuery);
     check(first.cache === 'MISS' && again.cache === 'HIT',
@@ -355,18 +362,18 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     console.log('\n===== mock: API on another origin, TARGET_API_BASE with a path =====');
     const apiBase = `http://127.0.0.1:${ports.api}/api`;
     const proxy = launch('cross-origin', ports.instances[4], {
-        ...direct, TARGET_API_BASE: apiBase, CACHE_SPORTS_PREFIX: '/sports/', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+        ...direct, TARGET_API_BASE: apiBase, CACHE_SPORTS_PREFIX: '/sports/fixtures', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (site and API on different origins)')) return proxy.kill();
+    const endpoint = '/sports/fixtures?status=FINISHED&limit=5&date=2026-12-09&sportSlug=football';
     const before = upstream.state.apiPortRequests;
-    const r = await c.api('/sports/matches?locale=cx');
-    check(r.status === 200 && Array.isArray(r.body?.matches) && upstream.hits('/api/sports/matches?locale=cx') === 1
-        && upstream.state.apiPortRequests === before + 1, `?endpoint=/sports/matches?locale=cx -> ${r.status}, answered by ${apiBase}/sports/matches`);
-    check(/\[api\] \/api\/sports\/matches\?locale=cx -> 200 \(MISS, credentials: omit\)/.test(proxy.log()),
-        'the cross-origin call went without cookies (credentials: omit)');
-    const again = await c.api('/sports/matches?locale=cx');
-    check(again.status === 200 && again.cache === 'HIT', `CACHE_SPORTS_PREFIX=/sports/ is matched below TARGET_API_BASE -> ${again.cache}`);
+    const r = await c.api(endpoint);
+    check(r.status === 200 && r.body?.fixtures?.length === 5 && upstream.hits(`/api${endpoint}`) === 1
+        && upstream.state.apiPortRequests === before + 1, `?endpoint=${endpoint} -> ${r.status}, answered by ${apiBase}/sports/fixtures`);
+    check(proxy.log().includes(`[api] /api${endpoint} -> 200 (MISS, credentials: omit)`), 'the cross-origin call went without cookies (credentials: omit)');
+    const again = await c.api(endpoint);
+    check(again.status === 200 && again.cache === 'HIT', `CACHE_SPORTS_PREFIX=/sports/fixtures is matched below TARGET_API_BASE -> ${again.cache}`);
     const escape = await c.api('/../plain/');
     check(escape.status === 400, `?endpoint=/../plain/ (out of ${apiBase}) -> ${escape.status} (expected 400)`);
     proxy.kill();
@@ -383,8 +390,8 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
     note(`backoff steps scaled down for the test: ${steps.join('ms, ')}ms, pause 8s (defaults 5s, 15s, 60s, 10 min)`);
 
-    const matches = await c.api(MOCK_CACHE_ENDPOINT, '&fresh=1');
-    check(matches.status === 200, 'cached a match list before the blocks start');
+    const fixtures = await c.api(MOCK_CACHE_ENDPOINT, '&fresh=1');
+    check(fixtures.status === 200, 'cached the fixture list before the blocks start');
     await sleep(800); // its (scaled) TTL is over: only a stale copy is left
 
     section('upstream answers 403 to everything');
@@ -590,11 +597,12 @@ async function mockDiscovery({ ports, tmp }) {
     try { result = JSON.parse(run.out); } catch { /* checked next */ }
     if (!check(run.code === 0 && Boolean(result), `discover.js finished (exit ${run.code}) and printed its result as JSON`)) return;
     const listed = (p) => result.candidates.find((x) => x.path === p);
-    const big = listed('/api/sports/events?locale=en');
-    check(Boolean(big) && big.method === 'GET' && big.bytes > 20 * 1024 && big.endpoint === '/api/sports/events?locale=en'
-        && /^object \{ events: array\(250\)/.test(big.shape),
+    const [fixturesCall, liveCall] = PAGE_CALLS;
+    const big = listed(fixturesCall);
+    check(Boolean(big) && big.method === 'GET' && big.bytes > 20 * 1024 && big.endpoint === fixturesCall
+        && /^object \{ fixtures: array\(250\), pagination: object\(4\) \}$/.test(big.shape),
     `the large JSON endpoint is listed: ${big ? `${big.method} ${big.path}, ${(big.bytes / 1024).toFixed(1)} KB, ${big.shape}` : 'missing'}`);
-    check(!listed('/api/sports/matches?locale=en'), 'the small match list (under 20 KB) is left out');
+    check(!listed(liveCall), `the small ${liveCall} answer (under 20 KB) is left out`);
     check(result.page?.challenge === true, 'the challenge was waited out before listening');
 }
 

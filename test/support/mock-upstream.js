@@ -1,20 +1,29 @@
 // Fake narobet.bet for `node test.js --mock` (no live network calls): a Next.js-style site whose /home page
 // loads JSON from its own /api/ routes, behind a Cloudflare-style challenge; the same API on a second port
 // (cross-origin, for TARGET_API_BASE on another host); and HTTP forward proxies (Basic auth) - each switchable
-// into failure modes, with counters the checks read.
+// into failure modes, with counters the checks read. The fixtures API has the shape of narobet.bet's:
+// /api/sports/fixtures?status=SCHEDULED|LIVE|FINISHED&limit=&date=&sportSlug= -> { fixtures, pagination }.
 import http from 'node:http';
 
-// A small match list, and a large one (over the 20 KB scripts/discover.js lists by default).
-const MATCHES = [
-    { id: 101, sport: 'football', league: 'Mock League', home: 'Red Lions', away: 'Blue Rivers', kickoff: '2026-12-12T13:00:00Z', odds: { home: 1.85, draw: 3.3, away: 4.2 } },
-    { id: 102, sport: 'football', league: 'Mock League', home: 'Green Hills', away: 'Gold Stars', kickoff: '2026-12-12T15:00:00Z', odds: { home: 2.4, draw: 3.1, away: 2.9 } },
-    { id: 103, sport: 'basketball', league: 'Mock Cup', home: 'Iron Hawks', away: 'Silver Owls', kickoff: '2026-12-12T18:30:00Z', odds: { home: 1.6, away: 2.3 } },
-];
-const EVENTS = Array.from({ length: 250 }, (_, i) => ({
-    id: 1000 + i, sport: 'football', league: `Mock League ${1 + (i % 12)}`, home: `Home Team ${i}`, away: `Away Team ${i}`,
-    kickoff: new Date(Date.UTC(2026, 11, 12, 12) + i * 15 * 60_000).toISOString(),
-    odds: { home: 1.5 + (i % 7) / 4, draw: 3 + (i % 5) / 5, away: 2 + (i % 9) / 3 },
-}));
+// What /home fetches, like the real one: a large fixture list (over the 20 KB scripts/discover.js lists by
+// default) and the small live list.
+export const PAGE_CALLS = ['/api/sports/fixtures?status=SCHEDULED&limit=500&date=2026-12-10&sportSlug=football', '/api/sports/live'];
+
+const TOTAL_FIXTURES = 250;
+const LEAGUE = { id: 'league-mock', name: 'Mock League', logo: null, country: 'Mockland', sport: 'football', rank: 1 };
+const team = (id, name) => ({ id: `team-${id}`, name, shortName: name.replace(/\W/g, '').slice(0, 3).toUpperCase(), logo: null });
+const fixture = (i, status) => ({
+    id: `fixture-${status.toLowerCase()}-${i}`,
+    homeTeam: team(2 * i, `Home Team ${i}`),
+    awayTeam: team(2 * i + 1, `Away Team ${i}`),
+    league: LEAGUE,
+    status,
+    kickoffAt: new Date(Date.UTC(2026, 11, status === 'FINISHED' ? 9 : 10, 12) + i * 15 * 60_000).toISOString(),
+    homeScore: status === 'SCHEDULED' ? null : i % 4,
+    awayScore: status === 'SCHEDULED' ? null : (i * 3) % 5,
+    minute: status === 'FINISHED' ? 90 : status === 'LIVE' ? 30 + (i % 50) : null,
+    odds: ['1', 'X', '2', '1X', 'X2', '12', 'O2.5', 'U2.5'].map((pick, n) => ({ market: n < 3 ? '1X2' : n < 6 ? 'DC' : 'OU', pick, price: 1.2 + ((i + n) % 9) / 3 })),
+});
 
 const hasClearance = (req) => /(^|;\s*)cf_clearance=/.test(req.headers.cookie || '');
 
@@ -45,8 +54,14 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         if (state.apiMode === 'block403') return send(403, { error: 'Forbidden' });
         if (state.apiMode === 'block429') return send(429, { error: 'Too many requests' });
         switch (url.pathname) {
-            case '/api/sports/matches': return send(200, { matches: MATCHES, locale: url.searchParams.get('locale') }, 150);
-            case '/api/sports/events': return send(200, { events: EVENTS, total: EVENTS.length, locale: url.searchParams.get('locale') });
+            case '/api/sports/fixtures': {
+                const status = url.searchParams.get('status') || 'SCHEDULED';
+                const limit = Number(url.searchParams.get('limit')) || 20;
+                const fixtures = Array.from({ length: Math.min(limit, TOTAL_FIXTURES) }, (_, i) => fixture(i, status));
+                const pagination = { page: 1, limit, total: TOTAL_FIXTURES, totalPages: Math.ceil(TOTAL_FIXTURES / limit) };
+                return send(200, { fixtures, pagination }, 150);
+            }
+            case '/api/sports/live': return send(200, { enabled: true, matches: [fixture(0, 'LIVE')], at: Date.now() });
             case '/api/plain/': return send(200, { plain: true, n: state.hits[key] });
             default: return send(404, { error: 'Not found' });
         }
@@ -67,10 +82,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         res.end(cleared
             ? `<!DOCTYPE html><html><head><title>Narobet (mock)</title></head><body><div id="__next">Sports</div>
                <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}},"page":"${url.pathname}","buildId":"mock"}</script>
-               <script>
-                 fetch('/api/sports/matches?locale=en').catch(() => {});
-                 fetch('/api/sports/events?locale=en').catch(() => {});
-               </script></body></html>`
+               <script>${PAGE_CALLS.map((call) => `fetch('${call}').catch(() => {});`).join(' ')}</script></body></html>`
             : `<html><head><title>Just a moment...</title></head><body><script>
                  setTimeout(() => { document.cookie = 'cf_clearance=mock' + Date.now() + '; path=/; max-age=86400'; location.reload(); }, 1000);
                </script></body></html>`);
