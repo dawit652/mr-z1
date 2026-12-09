@@ -1,14 +1,16 @@
 {
   "name": "scraping-proxy",
   "version": "1.0.0",
-  "description": "API proxy that serves hulusport.com data through a warmed-up Puppeteer session, with caching, pacing, a proxy pool, 403/429 backoff, telemetry and cookie persistence",
+  "description": "API proxy that serves a target site's JSON API (narobet.bet by default) through a warmed-up Puppeteer session, with caching, pacing, a proxy pool, 403/429 backoff, telemetry and cookie persistence",
   "main": "proxy.js",
   "scripts": {
     "start": "node start.js",
     "proxy": "node proxy.js",
+    "discover": "node scripts/discover.js",
     "test": "node test.js",
     "test:mock": "node test.js --mock",
-    "test:unit": "node --test test/config.test.js test/pacer.test.js test/proxy-pool.test.js test/telemetry.test.js test/session.test.js test/persist.test.js"
+    "test:discover": "node test.js --discover",
+    "test:unit": "node --test test/config.test.js test/pacer.test.js test/proxy-pool.test.js test/telemetry.test.js test/session.test.js test/persist.test.js test/target.test.js"
   },
   "engines": {
     "node": ">=18"

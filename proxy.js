@@ -12,6 +12,7 @@ import { ProxyPool } from './proxy-pool.js';
 import { Telemetry } from './telemetry.js';
 import { BlockBackoff } from './session.js';
 import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js';
+import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -20,11 +21,14 @@ const execFileAsync = promisify(execFile);
 // ---------------------------------------------------------------------------
 
 const {
-    PORT, HOST, PROXY_TOKEN, WARMUP_URL, API_ORIGIN, CHROME_PATH, CHROME_EXTRA_ARGS, REQUEST_TIMEOUT_MS,
+    PORT, HOST, PROXY_TOKEN, TARGET_ORIGIN, TARGET_HOME_URL, TARGET_API_BASE, CHROME_PATH, CHROME_EXTRA_ARGS, REQUEST_TIMEOUT_MS,
     MAX_CONCURRENT_PAGES, MAX_QUEUE, BREAKER_THRESHOLD, BREAKER_OPEN_MS, PROXY_MODE,
     SESSION_MAX_AGE_MS, BROWSER_MAX_AGE_MS, WATCHDOG_INTERVAL_MS, PROBE_TIMEOUT_MS,
     CACHE_MAX_BYTES, CACHE_TTL_SCALE, PAUSE_STALE_MAX_MS,
 } = config;
+// /api/fetch?endpoint=/path calls TARGET_API_BASE + /path, and never anything outside it.
+const underApiBase = (url) => endpointPathUnder(url, TARGET_API_BASE) !== null;
+const TARGET_HOSTS = targetHosts(config); // saved cookies of other hosts (an earlier target) are never put back
 const SUPERVISED = typeof process.send === 'function'; // started by start.js (IPC channel present)
 // Tags our Chrome so copies orphaned by a crashed run can be found and killed. Chrome ignores unknown switches.
 const INSTANCE_MARKER = `--mr-hulu1-proxy=port${String(PORT).padStart(5, '0')}`;
@@ -165,13 +169,23 @@ function routeFor(entry) {
     const key = routeKeyFor(entry);
     let route = routes.get(key);
     if (!route) {
+        const label = entry ? entry.id : 'direct';
         const saved = cookieStore.usableFor(key);
         if (saved.reason && saved.reason !== 'no saved cookies') {
-            log(`[cookies] ${entry ? entry.id : 'direct'}: not restoring saved cookies - ${saved.reason}`);
+            log(`[cookies] ${label}: not restoring saved cookies - ${saved.reason}`);
+        }
+        // Only the target's own cookies, and only with a clearance among them. After TARGET_ORIGIN changed, the old
+        // site's clearance would otherwise show as valid in /session/status and hold off clearance-expiry refreshes.
+        const ours = saved.cookies.filter((c) => cookieForHosts(c, TARGET_HOSTS));
+        const cookies = clearanceInfo(ours).present ? ours : [];
+        const foreign = saved.cookies.find((c) => c.name === 'cf_clearance' && !cookieForHosts(c, TARGET_HOSTS));
+        if (foreign) {
+            log(`[cookies] ${label}: not restoring the saved clearance of ${String(foreign.domain).replace(/^\./, '')} `
+                + `- the target is ${TARGET_HOSTS.join(', ')}`);
         }
         route = {
             key,
-            label: entry ? entry.id : 'direct',
+            label,
             proxy: entry,
             removed: false,
             context: null,           // its browser context (proxy routes; direct uses the default context)
@@ -184,9 +198,9 @@ function routeFor(entry) {
             refreshFailures: 0,      // in a row
             nextRefreshAt: 0,        // backoff after failed warmups
             lastRefresh: null,
-            cookies: saved.cookies,  // latest known cookies of this route
+            cookies,                 // latest known cookies of this route
             cookiesAt: 0,
-            restoredFromDisk: saved.cookies.length > 0,
+            restoredFromDisk: cookies.length > 0,
             lastUsedAt: 0,
         };
         routes.set(key, route);
@@ -421,23 +435,22 @@ function watchApiTraffic(page) {
     });
 }
 
-function apiHostSeen() {
-    const host = new URL(API_ORIGIN).host;
-    for (const call of pool.observed.values()) if (new URL(call.url).host === host) return true;
+function apiBaseSeen() {
+    for (const call of pool.observed.values()) if (underApiBase(call.url)) return true;
     return false;
 }
 
-let apiHostWarned = false;
-function warnIfApiHostUnseen() {
-    if (apiHostWarned || pool.observed.size === 0 || apiHostSeen()) return;
-    apiHostWarned = true;
+let apiBaseWarned = false;
+function warnIfApiBaseUnseen() {
+    if (apiBaseWarned || pool.observed.size === 0 || apiBaseSeen()) return;
+    apiBaseWarned = true;
     const hosts = [...new Set([...pool.observed.values()].map((c) => new URL(c.url).host))];
-    logWarn(`[session] the site made no calls to ${API_ORIGIN} while loading - it called ${hosts.join(', ')}. `
-        + 'If the API moved, set API_ORIGIN (details: GET /api/observed).');
+    logWarn(`[session] the site made no calls under ${TARGET_API_BASE} while loading - it called ${hosts.join(', ')}. `
+        + 'If its API lives elsewhere, set TARGET_API_BASE (details: GET /api/observed, node scripts/discover.js).');
 }
 
 // ---------------------------------------------------------------------------
-// Sessions: one long-lived page on WARMUP_URL per route. API calls run inside it, so they carry the
+// Sessions: one long-lived page on TARGET_HOME_URL per route. API calls run inside it, so they carry the
 // site's origin, cookies and request style. Rebuilt blue/green - the old page keeps serving until the
 // new one is ready - when it breaks, when Cloudflare challenges again, and on a schedule.
 // ---------------------------------------------------------------------------
@@ -486,7 +499,7 @@ async function createSession(route, browser) {
         watchApiTraffic(page);
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
         page.on('close', () => markSessionBroken(session, 'page closed'));
-        const res = await page.goto(WARMUP_URL, { waitUntil: 'networkidle2', timeout: REQUEST_TIMEOUT_MS });
+        const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'networkidle2', timeout: REQUEST_TIMEOUT_MS });
         if (res && res.status() >= 500) throw new Error(`warmup page answered HTTP ${res.status()}`);
         session.challengeSolved = isChallengeTitle(await page.title().catch(() => ''));
         if (!(await waitForChallengeToClear(page, 30_000))) throw new Error('challenge page still showing after 30s');
@@ -494,7 +507,7 @@ async function createSession(route, browser) {
         pool.everWarm = true;
         await snapshotCookies(route, { browser, force: true });
         cookieStore.save();
-        warnIfApiHostUnseen();
+        warnIfApiBaseUnseen();
         log(`[session] #${session.id} ready${route.proxy ? ` via ${route.label}` : ''} (status ${res?.status()}, `
             + `${session.challengeSolved ? 'challenge solved' : 'no challenge shown'}, ${route.cookies.length} cookies, `
             + `${pool.observed.size} API calls observed)`);
@@ -708,9 +721,10 @@ const looksLikeChallenge = (r) => r.status === 403 && r.contentType.includes('te
 const PAGE_GONE = /execution context was destroyed|target closed|session closed|connection closed|detached|crashed/i;
 const TRANSIENT_STATUS = new Set([500, 502, 503, 504, 520, 521, 522, 523, 524]);
 
-// Credentials mode that works. The site's own API calls carry no cookies, so start there. Until a
-// mode is confirmed, a CORS rejection (TypeError) makes the call try the other mode too.
-let preferredCredentials = 'omit';
+// Credentials mode that works. Start like the site's own calls: an API on the site's origin (the default
+// TARGET_API_BASE) gets the session's cookies; an API on another host starts without, as cross-origin calls
+// usually do. Until a mode is confirmed, a CORS rejection (TypeError) makes the call try the other mode too.
+let preferredCredentials = new URL(TARGET_API_BASE).origin === TARGET_ORIGIN ? 'include' : 'omit';
 let credentialsConfirmed = false;
 
 // Circuit breaker for failures that aren't blocks - network errors, timeouts, non-JSON answers.
@@ -981,7 +995,7 @@ async function fetchApi(url, deadline, endpointKey) {
         if (r.error) {
             verdict = 'fail';
             failure = r.error;
-            throw new HttpError(502, `fetch from ${new URL(WARMUP_URL).host} via ${r.via} failed (${r.error}) - network, proxy, CORS or blocking; `
+            throw new HttpError(502, `fetch from ${new URL(TARGET_ORIGIN).host} via ${r.via} failed (${r.error}) - network, proxy, CORS or blocking; `
                 + 'see GET /api/observed for how the site itself calls the API');
         }
         if (r.status === 403 || r.status === 429) {
@@ -1031,13 +1045,19 @@ async function fetchApi(url, deadline, endpointKey) {
 
 // ttl: how long a response is reused. stale: how much longer it may still be served while upstream
 // is failing (X-Cache: STALE). During a 403/429 backoff the limit is PAUSE_STALE_MAX_MIN instead.
-// First matching rule wins. Paths without a rule (live data) are never stored, but identical
+// prefix: compared with the start of the endpoint path - the ?endpoint= value without its query string -
+// so ?locale= / ?device= variants share a rule (each variant is still cached on its own).
+// First matching rule wins. Endpoints without a rule (live data) are never stored, but identical
 // requests that arrive while one is in flight still share that call.
 const CACHE_RULES = [
-    { pattern: /^\/player\/sport\/events\/prematch\//, ttlMs: 10_000, staleMs: 2 * 60_000 },
-    { pattern: /^\/player\/casino-new\/lobby\//, ttlMs: 5 * 60_000, staleMs: 60 * 60_000 },
-    { pattern: /config|features/, ttlMs: 10 * 60_000, staleMs: 6 * 60 * 60_000 }, // sport/config, slip-config, features...
-].map((r) => ({ ...r, ttlMs: r.ttlMs * CACHE_TTL_SCALE, staleMs: r.staleMs * CACHE_TTL_SCALE }));
+    // The sports endpoint. Placeholder until `node scripts/discover.js` has shown which one it is: set
+    // CACHE_SPORTS_PREFIX (and CACHE_SPORTS_TTL_MS / CACHE_SPORTS_STALE_MS) in proxy.env. Off while the prefix is empty.
+    { prefix: config.CACHE_SPORTS_PREFIX, ttlMs: config.CACHE_SPORTS_TTL_MS, staleMs: config.CACHE_SPORTS_STALE_MS },
+    // Rules for further endpoints go here. TTLs by how fast the data changes, as used for the previous target:
+    // { prefix: '/api/...', ttlMs: 10_000, staleMs: 2 * 60_000 },            // live lists (prematch events)
+    // { prefix: '/api/...', ttlMs: 5 * 60_000, staleMs: 60 * 60_000 },       // lobbies, catalogs
+    // { prefix: '/api/...', ttlMs: 10 * 60_000, staleMs: 6 * 60 * 60_000 },  // config, feature flags
+].filter((r) => r.prefix).map((r) => ({ ...r, ttlMs: r.ttlMs * CACHE_TTL_SCALE, staleMs: r.staleMs * CACHE_TTL_SCALE }));
 
 const cache = {
     entries: new Map(),  // url -> { status, body, etag, storedAt, expiresAt, staleUntil, keepUntil, via }; LRU order
@@ -1049,7 +1069,10 @@ const cache = {
     staleServed: 0,
 };
 
-const ruleFor = (url) => CACHE_RULES.find((r) => r.pattern.test(url.pathname)) || null;
+const ruleFor = (url) => {
+    const endpointPath = endpointPathUnder(url, TARGET_API_BASE) ?? url.pathname;
+    return CACHE_RULES.find((r) => endpointPath.startsWith(r.prefix)) || null;
+};
 
 function cacheDelete(key) {
     const entry = cache.entries.get(key);
@@ -1157,17 +1180,22 @@ function sendError(res, err) {
     res.status(e.status).json({ error: e.message, ...e.extra });
 }
 
-/** Builds the API URL and refuses anything that would leave API_ORIGIN. */
+/** Builds TARGET_API_BASE + endpoint and refuses anything that would leave it (another origin, or ../ out of its path). */
 function resolveApiUrl(endpoint) {
     if (typeof endpoint !== 'string' || !endpoint.trim()) {
-        throw new HttpError(400, 'Missing ?endpoint= parameter (e.g. /player/sport/events/prematch/?locale=en)');
+        throw new HttpError(400, `Missing ?endpoint= parameter: a path under ${TARGET_API_BASE} (node scripts/discover.js lists candidates)`);
     }
     if (endpoint.length > 2048) throw new HttpError(400, 'endpoint is too long');
     if (!endpoint.startsWith('/') || endpoint.startsWith('//')) {
         throw new HttpError(400, 'endpoint must be a path starting with a single "/"');
     }
-    const url = new URL(endpoint, API_ORIGIN);
-    if (url.origin !== API_ORIGIN) throw new HttpError(400, 'endpoint must stay on ' + API_ORIGIN);
+    let url;
+    try {
+        url = new URL(TARGET_API_BASE + endpoint);
+    } catch {
+        throw new HttpError(400, 'endpoint is not a valid path');
+    }
+    if (!underApiBase(url)) throw new HttpError(400, `endpoint must stay under ${TARGET_API_BASE}`);
     return url;
 }
 
@@ -1230,6 +1258,7 @@ app.get('/health', (req, res) => {
     const proxies = proxyPool.snapshot();
     res.json({
         status: overallStatus(),
+        target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, apiBase: TARGET_API_BASE },
         browser: {
             connected: Boolean(pool.browser?.connected),
             pid: pool.browser?.process()?.pid ?? null,
@@ -1254,7 +1283,7 @@ app.get('/health', (req, res) => {
             clearanceExpiresInSec: clearance.expiresAt ? Math.round((clearance.expiresAt - now) / 1000) : null,
             cookieNames: primary.cookies.map((c) => c.name),
             observedApiCalls: pool.observed.size,
-            apiHostSeen: apiHostSeen(),
+            apiBaseSeen: apiBaseSeen(),
         },
         upstream: {
             circuit: breaker.state,
@@ -1278,7 +1307,7 @@ app.get('/health', (req, res) => {
             coalesced: cache.coalesced,
             staleServed: cache.staleServed,
             inflight: cache.inflight.size,
-            rules: CACHE_RULES.map((r) => ({ pattern: String(r.pattern), ttlSec: r.ttlMs / 1000, staleSec: r.staleMs / 1000 })),
+            rules: CACHE_RULES.map((r) => ({ prefix: r.prefix, ttlSec: r.ttlMs / 1000, staleSec: r.staleMs / 1000 })),
         },
         process: { pid: process.pid, supervised: SUPERVISED, rssMb: Math.round(process.memoryUsage().rss / 1048576) },
         uptimeSec: Math.round((now - startedAt) / 1000),
@@ -1371,7 +1400,7 @@ app.get('/metrics', (req, res) => {
     });
 });
 
-// GET /api/fetch?endpoint=/player/sport/events/prematch/?locale=en   (&fresh=1 skips the cache)
+// GET /api/fetch?endpoint=/api/...   -> TARGET_API_BASE + endpoint   (&fresh=1 skips the cache)
 app.get('/api/fetch', async (req, res) => {
     const t0 = Date.now();
     const deadline = t0 + REQUEST_TIMEOUT_MS;
@@ -1433,28 +1462,35 @@ app.get('/api/fetch', async (req, res) => {
     }
 });
 
-// GET /api/observed - the XHR/fetch calls hulusport.com made while loading (newest last)
+// GET /api/observed - the XHR/fetch calls the target site made while loading (newest last). `endpoint` is
+// what to pass as /api/fetch?endpoint= to make the same call (null when it isn't under TARGET_API_BASE).
 app.get('/api/observed', (req, res) => {
-    const calls = [...pool.observed.values()];
+    const calls = [...pool.observed.values()].map((c) => {
+        const url = new URL(c.url);
+        const endpointPath = endpointPathUnder(url, TARGET_API_BASE);
+        return { ...c, endpoint: endpointPath === null ? null : endpointPath + url.search };
+    });
     const filter = req.query.host;
     res.json({
-        apiOrigin: API_ORIGIN,
+        apiBase: TARGET_API_BASE,
         count: calls.length,
         hosts: [...new Set(calls.map((c) => new URL(c.url).host))],
         calls: filter ? calls.filter((c) => new URL(c.url).host.includes(filter)) : calls,
     });
 });
 
-// Legacy: GET /fetch?url=https://hulusport.com/  ->  { status, url, bodySnippet }
+// Legacy: GET /fetch?url=https://narobet.bet/home  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
 app.get('/fetch', async (req, res) => {
     const targetUrl = req.query.url;
-    if (!targetUrl) return res.status(400).json({ error: 'Missing ?url= parameter' });
+    if (!targetUrl || typeof targetUrl !== 'string') return res.status(400).json({ error: 'Missing ?url= parameter' });
+    let parsed;
     try {
-        const parsed = new URL(targetUrl);
+        parsed = new URL(targetUrl);
         if (!/^https?:$/.test(parsed.protocol)) throw new Error('bad protocol');
     } catch {
         return res.status(400).json({ error: 'url must be an absolute http(s) URL' });
     }
+    if (parsed.origin !== TARGET_ORIGIN) return res.status(400).json({ error: `url must be on ${TARGET_ORIGIN} (TARGET_ORIGIN)` });
 
     try {
         const { route, via } = chooseRoute();
@@ -1463,7 +1499,7 @@ app.get('/fetch', async (req, res) => {
             await pacer.pace({ maxWaitMs: Math.max(0, remainingMs - 1000) }).catch((err) => {
                 throw err instanceof PacingQueueFull ? new HttpError(503, err.message, {}, retryAfter(err.waitMs)) : err;
             });
-            const response = await page.goto(targetUrl, { waitUntil: 'networkidle2', timeout: Math.max(1000, deadline - Date.now()) });
+            const response = await page.goto(parsed.href, { waitUntil: 'networkidle2', timeout: Math.max(1000, deadline - Date.now()) });
             const status = response ? response.status() : 0;
             const html = await page.content();
             return { status, url: targetUrl, bodySnippet: html.substring(0, 3000) };
@@ -1501,10 +1537,12 @@ server = app.listen(PORT, HOST, async (err) => {
         return shutdown('listen-error', 1);
     }
     log(`PROXY READY on http://${HOST}:${PORT}${SUPERVISED ? ' (supervised by start.js)' : ''}`);
-    log('  GET /api/fetch?endpoint=/player/sport/events/prematch/?locale=en   (&fresh=1 skips the cache)');
+    log(`[target] sessions load ${TARGET_HOME_URL}; /api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
+    log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
-    log('  GET /fetch?url=https://hulusport.com/   (legacy)');
+    log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);
     for (const warning of config.warnings) logWarn(`[config] ${warning}`);
+    if (!config.CACHE_SPORTS_PREFIX) log('[cache] no rule for the sports endpoint yet - set CACHE_SPORTS_PREFIX once node scripts/discover.js has found it');
     const [jitterLo, jitterHi] = config.REQUEST_JITTER_MS;
     log(`[pacing] ${jitterLo}-${jitterHi}ms jitter and at least ${config.REQUEST_MIN_INTERVAL_MS}ms between upstream calls; `
         + `403/429 backoff ${config.BLOCK_BACKOFF_STEPS_MS.map((ms) => `${ms / 1000}s`).join(' -> ')} -> pause ${config.BLOCK_PAUSE_MS / 60_000} min`);

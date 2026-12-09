@@ -63,8 +63,57 @@ Remove: `Unregister-ScheduledTask mr-hulu1 -Confirm:$false`.
 
 `GET /health` shows `"status": "ready"` once the session is warm (usually within a minute; faster
 when `cookies.json` still holds a valid Cloudflare clearance). Until then requests wait for it or
-get `503` with `Retry-After`. If hulusport.com is unreachable at boot, the proxy keeps retrying on
+get `503` with `Retry-After`. If the target site is unreachable at boot, the proxy keeps retrying on
 its own with backoff.
+
+## Changing target
+
+Three settings in `proxy.env` say which site the proxy serves. Restart after changing them.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `TARGET_ORIGIN` | `https://narobet.bet` | The site: scheme and host, no path. `/fetch?url=` only accepts URLs on it. |
+| `TARGET_HOME_PATH` | `/home` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
+| `TARGET_API_BASE` | `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://narobet.bet/api`); endpoints can't leave it. |
+
+`WARMUP_URL` and `API_ORIGIN` from earlier versions stop the proxy at startup with a message naming
+their replacement - delete them from `proxy.env`. Saved cookies of the previous site are not put back
+(the log says so); `cookies.json` holds the new site's after the first warmup.
+
+**1. Find the endpoint.** One page load, like a session warmup, straight from this server (the proxy
+can keep running):
+
+```bash
+node scripts/discover.js            # or: node test.js --discover
+```
+
+It lists every XHR/fetch answer of the home page that is JSON and larger than 20 KB - path, method,
+size and top-level shape (array length or object keys) - largest first, and prints a ready-made
+`curl` line for the first one. `--min-kb 5` lowers the threshold; `--wait-ms 20000` waits longer for
+data the page loads late. When nothing JSON shows up, its notes say whether the page gets its data
+another way (React Server Components data, or embedded in the HTML). Only GET endpoints under
+`TARGET_API_BASE` can be served.
+
+**2. Try it through the proxy** with that `curl` line, or with the end-to-end checks:
+
+```bash
+node test.js "/api/<path>?<query>"
+```
+
+The proxy passes the endpoint's JSON through as it is; parsing it is up to the caller.
+
+**3. Give it a cache rule** in `proxy.env`, then restart:
+
+```ini
+CACHE_SPORTS_PREFIX=/api/sports/    # the start of the endpoint's path, without the ?query
+CACHE_SPORTS_TTL_MS=10000           # reuse a response this long
+CACHE_SPORTS_STALE_MS=120000        # and serve it this much longer while upstream fails (X-Cache: STALE)
+```
+
+The prefix is compared with the `?endpoint=` path without its query string, so `?locale=` and
+`?device=` variants all fall under the rule (each variant is still cached separately). `GET /health`
+lists the active rules under `cache.rules`, and a repeated call answers `X-Cache: HIT`. Endpoints
+without a rule are never cached; rules for more endpoints go in `CACHE_RULES` in `proxy.js`.
 
 ---
 
@@ -145,8 +194,9 @@ curl -s -X POST -H "X-Proxy-Admin: 1" "127.0.0.1:8080/session/refresh?route=203.
 curl -s -X POST -H "X-Proxy-Admin: 1" "127.0.0.1:8080/session/refresh?resetBackoff=1"      # also lift a 403/429 pause
 ```
 
-A refresh loads hulusport.com in a new page (that is traffic to the site) and swaps it in when it is
-ready; requests keep using the old page until then. Sessions also refresh on their own: every
+A refresh loads the target's home page (`TARGET_ORIGIN` + `TARGET_HOME_PATH`) in a new page (that
+is traffic to the site) and swaps it in when it is ready; requests keep using the old page until
+then. Sessions also refresh on their own: every
 `SESSION_MAX_AGE_MIN`, when the clearance cookie expires, and when the watchdog finds a page stuck.
 Only use `resetBackoff=1` after changing something (e.g. a new proxy or a slower pace) - otherwise
 the next calls are likely blocked again and the pause starts over.
@@ -157,7 +207,7 @@ the next calls are likely blocked again and the pause starts over.
 curl -s 127.0.0.1:8080/metrics
 ```
 
-- `totals` and `endpoints["/player/..."]` - per endpoint (by path, without the query string):
+- `totals` and `endpoints["/api/..."]` - per endpoint (by upstream path, without the query string):
   - `requests`: calls to `/api/fetch` for that path.
   - `cacheHits` / `cacheMisses` / `coalesced` / `staleServed`: how they were answered. A high
     `staleServed` means clients are getting old data - see `backoff` and `circuitBreaker`.
@@ -180,7 +230,7 @@ What to do about common patterns:
 |---|---|---|
 | `WARN [telemetry] ... 403/429 rate` | The site is limiting you | Raise `REQUEST_MIN_INTERVAL_MS`, lengthen cache times, check if one proxy's IP is burned (`/health/proxies`) |
 | `CRITICAL [backoff] ... pausing ALL upstream calls` | 4 blocks in a row | Wait out the pause; investigate before `resetBackoff=1` |
-| `upstream4xx` has `404` | An endpoint moved | Compare with `GET /api/observed` |
+| `upstream4xx` has `404` | An endpoint moved | Compare with `GET /api/observed`, or run `node scripts/discover.js` |
 | `upstreamErrors` / `upstreamTimeouts` rising | Network or proxy trouble | `GET /health/proxies` - look for `failing` / `benched` |
 | `pacing.waiting` stays high | More uncached calls than the pace allows | Longer cache times, fewer distinct endpoints, or a smaller `REQUEST_MIN_INTERVAL_MS` if the site tolerates it |
 | `latencyMs.p95` climbing | The site or a proxy is slow | Compare endpoints and proxies |
@@ -199,7 +249,13 @@ refreshes - unless you force one.
 
 ```bash
 npm run test:unit       # the modules on their own (node --test), a few seconds
-node test.js --mock     # everything against a local mock site, API and proxies (~3 min, ports 18300-18324)
+node test.js --mock     # everything against a fake narobet.bet on 127.0.0.1:9911, no live network calls
+                        # (~4 min; also ports 18300-18325 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
+node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
 node test.js            # against the running proxy and the live site (about 30 extra upstream calls)
 node test.js --quick    # live, without the pacing checks
 ```
+
+Without endpoints on the command line, the live run checks the JSON calls under `TARGET_API_BASE`
+that the site made during warmup (`GET /api/observed`), and its cache check needs a cache rule
+(`CACHE_SPORTS_PREFIX`) that covers one of them.

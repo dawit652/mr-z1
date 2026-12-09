@@ -81,13 +81,40 @@ export function loadConfig(env = process.env) {
     const HOST = raw('HOST') ?? '127.0.0.1';
     const PROXY_TOKEN = raw('PROXY_TOKEN') ?? '';
     if (!LOOPBACK_HOSTS.includes(HOST) && !PROXY_TOKEN) {
-        throw new ConfigError(`Refusing to listen on ${HOST} without PROXY_TOKEN: anyone who can reach this port could use the proxy, `
-            + 'and /fetch?url= could reach your internal network. Set PROXY_TOKEN (in proxy.env), or keep HOST=127.0.0.1.');
+        throw new ConfigError(`Refusing to listen on ${HOST} without PROXY_TOKEN: anyone who can reach this port could use the proxy `
+            + 'and its session on the target site. Set PROXY_TOKEN (in proxy.env), or keep HOST=127.0.0.1.');
     }
     if (raw('UPSTREAM_RPS') !== undefined || raw('UPSTREAM_BURST') !== undefined) {
         warnings.push('UPSTREAM_RPS / UPSTREAM_BURST are no longer used - upstream pacing is REQUEST_MIN_INTERVAL_MS + REQUEST_JITTER_MS');
     }
     const STATE_DIR = file('STATE_DIR', '.proxy-state');
+
+    // Target (deploy/README.md, "Changing target"): the site, the page every session loads, and the base that
+    // /api/fetch endpoints are appended to. The settings they replaced must not linger in proxy.env.
+    for (const [old, replacement] of [['WARMUP_URL', 'TARGET_ORIGIN and TARGET_HOME_PATH'], ['API_ORIGIN', 'TARGET_API_BASE']]) {
+        if (raw(old) !== undefined) throw new ConfigError(`${old} is no longer used - set ${replacement} instead and remove ${old} (see proxy.env.example)`);
+    }
+    const origin = httpUrl('TARGET_ORIGIN', 'https://narobet.bet');
+    if (origin.pathname !== '/' || origin.search || origin.hash || origin.username || origin.password) {
+        throw new ConfigError(`TARGET_ORIGIN=${raw('TARGET_ORIGIN')} is invalid: expected scheme and host only, e.g. https://narobet.bet `
+            + '(the page path goes in TARGET_HOME_PATH)');
+    }
+    const TARGET_ORIGIN = origin.origin;
+    const TARGET_HOME_PATH = raw('TARGET_HOME_PATH') ?? '/home';
+    const homeUrl = /^\/(?!\/)[^\s\\]*$/.test(TARGET_HOME_PATH) ? new URL(TARGET_HOME_PATH, TARGET_ORIGIN) : null;
+    if (homeUrl?.origin !== TARGET_ORIGIN) {
+        throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /home`);
+    }
+    const apiBase = httpUrl('TARGET_API_BASE', TARGET_ORIGIN);
+    if (apiBase.search || apiBase.hash || apiBase.username || apiBase.password) {
+        throw new ConfigError(`TARGET_API_BASE=${raw('TARGET_API_BASE')} is invalid: expected scheme, host and optionally a path `
+            + '(e.g. https://narobet.bet/api), without a ?query, #fragment or credentials');
+    }
+    const CACHE_SPORTS_PREFIX = raw('CACHE_SPORTS_PREFIX') ?? '';
+    if (CACHE_SPORTS_PREFIX && !/^\/[^\s?#]*$/.test(CACHE_SPORTS_PREFIX)) {
+        throw new ConfigError(`CACHE_SPORTS_PREFIX=${CACHE_SPORTS_PREFIX} is invalid: expected the start of an endpoint path, `
+            + 'e.g. /api/sports/ (without the ?query - rules ignore it)');
+    }
 
     return Object.freeze({
         // Server
@@ -95,8 +122,10 @@ export function loadConfig(env = process.env) {
         HOST,
         PROXY_TOKEN,
         // Target
-        WARMUP_URL: httpUrl('WARMUP_URL', 'https://hulusport.com/').href,
-        API_ORIGIN: httpUrl('API_ORIGIN', 'https://api.hulusport.com').origin,
+        TARGET_ORIGIN,
+        TARGET_HOME_PATH,
+        TARGET_HOME_URL: homeUrl.href, // where every session starts
+        TARGET_API_BASE: apiBase.origin + apiBase.pathname.replace(/\/+$/, ''), // /api/fetch calls this + ?endpoint=
         CHROME_PATH: raw('CHROME_PATH') ?? 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
         // Extra Chrome switches, e.g. "--host-resolver-rules=MAP a.test 127.0.0.1 --lang=en" (split before each --)
         CHROME_EXTRA_ARGS: (raw('CHROME_EXTRA_ARGS') ?? '').split(/\s+(?=--)/).map((s) => s.trim()).filter(Boolean),
@@ -133,6 +162,10 @@ export function loadConfig(env = process.env) {
         // Cache
         CACHE_MAX_BYTES: number('CACHE_MAX_MB', 200, { min: 0, above: true }) * 1024 * 1024,
         CACHE_TTL_SCALE: number('CACHE_TTL_SCALE', 1, { min: 0, above: true }),
+        // Cache rule for the sports endpoint (CACHE_RULES in proxy.js) - off while the prefix is empty
+        CACHE_SPORTS_PREFIX,
+        CACHE_SPORTS_TTL_MS: number('CACHE_SPORTS_TTL_MS', 10_000, { min: 0 }),
+        CACHE_SPORTS_STALE_MS: number('CACHE_SPORTS_STALE_MS', 2 * 60_000, { min: 0 }),
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),

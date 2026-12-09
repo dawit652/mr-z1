@@ -1,33 +1,37 @@
-// Checks a mr-hulu1 proxy end to end.
+// Checks the proxy end to end.
 //
-//   node test.js                against the proxy that is running now (the live site). PROXY=http://host:port
+//   node test.js                against the proxy that is running now (the live target). PROXY=http://host:port
 //                               overrides the address; PORT and PROXY_TOKEN are read from proxy.env like the proxy does.
-//   node test.js --mock         (or TARGET_MODE=mock) starts a mock site, API and forward proxies plus its own
-//                               proxy.js instances on spare ports, and runs every check - including the ones that need
-//                               control over upstream: proxy benching, the 403 backoff sequence, cookies across restarts.
-//   node test.js /player/...    live: check these endpoints instead of the default three
+//   node test.js /api/...       live: check these endpoints (default: the JSON calls under TARGET_API_BASE that the
+//                               site made during warmup, from /api/observed)
 //   node test.js --quick        live: skip the pacing checks (they make about 30 extra upstream calls)
+//   node test.js --mock         (or TARGET_MODE=mock) no live network calls: starts a fake narobet.bet on 127.0.0.1:9911
+//                               (MOCK_SITE_PORT), a cross-origin API and forward proxies, plus its own proxy.js instances on
+//                               spare ports (from MOCK_PORT_BASE, 18300), and runs every check - including the ones that need
+//                               control over upstream: proxy benching, the 403 backoff sequence, cookies across restarts.
+//   node test.js --discover     runs scripts/discover.js against the live target and prints the candidate endpoints;
+//                               never fails. Other options go to the script (--min-kb 5, --wait-ms 15000).
+//                               With --mock: checks scripts/discover.js against the fake site instead.
 import './load-env.js';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startMockUpstream } from './test/support/mock-upstream.js';
-import { startProcess } from './test/support/proxy-process.js';
+import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const ARGS = process.argv.slice(2);
 const MODE = ARGS.includes('--mock') ? 'mock' : (process.env.TARGET_MODE || 'live').toLowerCase();
+const DISCOVER = ARGS.includes('--discover');
 const QUICK = ARGS.includes('--quick');
 const CLIENT_TIMEOUT_MS = 60_000; // longer than the proxy's own 45s so we see its 504, not ours
 
-// Closest matches to the original three among the calls hulusport.com makes (see /api/observed).
-const DEFAULT_CASES = [
-    '/player/sport/config/?locale=en',             // instead of /sport-data/coredata/?ln=en
-    '/player/sport/events/prematch/?locale=en',    // instead of /sport-data/matches/?ln=en
-    '/player/casino-new/lobby/?device=desktop',    // was /casino-new/lobby/?device=desktop
-];
-const CACHE_CHECK_ENDPOINT = '/player/sport/config/?locale=en'; // has a cache rule in proxy.js
+// The fake site's API (test/support/mock-upstream.js). Mock instances give MOCK_SPORTS_PREFIX a cache rule.
+const MOCK_CASES = ['/api/sports/matches?locale=en', '/api/sports/events?locale=en'];
+const MOCK_SPORTS_PREFIX = '/api/sports/';
+const MOCK_CACHE_ENDPOINT = '/api/sports/matches?locale=en';
 
 let failures = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -101,6 +105,35 @@ function printFailure(r) {
     if (r.body?.bodySnippet) note(`upstream body: ${r.body.bodySnippet.slice(0, 200).replace(/\s+/g, ' ')}`);
 }
 
+/** The ?endpoint= values of the GET JSON calls under TARGET_API_BASE that the site made while loading (/api/observed). */
+async function observedEndpoints(c) {
+    const observed = await c.json('/api/observed');
+    return [...new Set((observed.calls ?? [])
+        .filter((call) => call.endpoint && call.method === 'GET' && call.status === 200 && /json/.test(call.contentType))
+        .map((call) => call.endpoint))];
+}
+
+/** Whether a cache rule (GET /health -> cache.rules) covers `endpoint`: its path starts with the rule's prefix. */
+const hasCacheRule = (health, endpoint) => (health.cache?.rules ?? []).some((r) => endpoint.split('?')[0].startsWith(r.prefix));
+
+/**
+ * Runs scripts/discover.js. With `env`: those settings instead of this shell's and proxy.env, and stdout
+ * (its --json result) captured; without: everything passes through to this console.
+ */
+function runDiscover(args, env = null) {
+    return new Promise((resolve) => {
+        const child = spawn(process.execPath, [path.join(ROOT, 'scripts', 'discover.js'), ...args], {
+            cwd: ROOT,
+            env: env ? cleanEnv(env) : process.env,
+            stdio: ['ignore', env ? 'pipe' : 'inherit', 'inherit'],
+        });
+        let out = '';
+        child.stdout?.on('data', (chunk) => { out += chunk; });
+        child.on('error', (err) => resolve({ code: null, out, error: err.message }));
+        child.on('close', (code) => resolve({ code, out }));
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Checks shared by live and mock runs
 // ---------------------------------------------------------------------------
@@ -125,14 +158,14 @@ async function printObserved(c) {
     }
 }
 
-async function checkCache(c) {
-    section(`cache (${CACHE_CHECK_ENDPOINT})`);
-    await c.api(CACHE_CHECK_ENDPOINT); // make sure it is stored
-    const repeat = await c.api(CACHE_CHECK_ENDPOINT);
+async function checkCache(c, endpoint) {
+    section(`cache (${endpoint})`);
+    await c.api(endpoint); // make sure it is stored
+    const repeat = await c.api(endpoint);
     check(repeat.status === 200 && repeat.cache === 'HIT', `repeat request -> ${repeat.cache}, age ${repeat.age}s, ${repeat.ms}ms (expected HIT)`);
-    const fresh = await c.api(CACHE_CHECK_ENDPOINT, '&fresh=1');
+    const fresh = await c.api(endpoint, '&fresh=1');
     check(fresh.status === 200 && fresh.cache === 'MISS', `&fresh=1 -> ${fresh.cache}, ${fresh.ms}ms (expected MISS)`);
-    const burst = await Promise.all(Array.from({ length: 5 }, () => c.api(CACHE_CHECK_ENDPOINT, '&fresh=1')));
+    const burst = await Promise.all(Array.from({ length: 5 }, () => c.api(endpoint, '&fresh=1')));
     const states = burst.map((r) => r.cache);
     check(burst.every((r) => r.status === 200) && states.filter((s) => s === 'MISS').length === 1,
         `5 simultaneous requests -> ${states.join(', ')} (expected one upstream call)`);
@@ -150,6 +183,8 @@ async function checkLegacy(c, url) {
     const legacy = await c.get(`/fetch?url=${encodeURIComponent(url)}`);
     check(legacy.status === 200 && typeof legacy.body?.bodySnippet === 'string',
         `legacy /fetch -> ${legacy.status}, upstream status ${legacy.body?.status ?? '-'}, ${legacy.ms}ms`);
+    const offTarget = await c.get(`/fetch?url=${encodeURIComponent('https://example.com/')}`);
+    check(offTarget.status === 400, `legacy /fetch of a URL not on TARGET_ORIGIN -> ${offTarget.status} (expected 400)`);
 }
 
 async function checkOperationalEndpoints(c) {
@@ -228,57 +263,112 @@ async function runLive() {
         console.error(`❌ proxy not reachable at ${base}. Start it with: node start.js`);
         process.exit(1);
     }
-    if (!health.session) {
+    if (!health.session || !health.target) {
         console.error(`❌ ${base}/health didn't return the expected JSON - is an older proxy.js still running on that port?`);
         process.exit(1);
     }
+    console.log(`Target: sessions load ${health.target.homeUrl}, /api/fetch calls ${health.target.apiBase} + endpoint`);
     console.log(`Health: status=${health.status}, cookies=${health.session.cookiesLoaded}, cf_clearance=${health.session.cfClearance}, `
         + `circuit=${health.upstream?.circuit ?? '-'}, backoff=${health.upstream?.backoff?.state ?? '-'}, proxies=${health.proxies?.mode ?? '-'}, `
         + `warmupError=${health.session.warmupError ?? 'none'}`);
 
+    const observed = await observedEndpoints(c);
     const cliCases = ARGS.filter((a) => a.startsWith('/'));
-    const before = failures;
-    await checkEndpoints(c, cliCases.length ? cliCases : DEFAULT_CASES);
-    if (failures > before) await printObserved(c);
-    await checkCache(c);
+    const cases = cliCases.length ? cliCases : observed.slice(0, 3);
+    if (!cliCases.length && cases.length) {
+        console.log(`No endpoints given: checking ${cases.length} of the ${observed.length} JSON calls under ${health.target.apiBase} the site made during warmup`);
+    }
+    if (cases.length) {
+        const before = failures;
+        await checkEndpoints(c, cases);
+        if (failures > before) await printObserved(c);
+        const cached = cases.find((endpoint) => hasCacheRule(health, endpoint));
+        if (cached) await checkCache(c, cached);
+        else skip('cache check skipped: no cache rule covers these endpoints - set CACHE_SPORTS_PREFIX (deploy/README.md, "Changing target")');
+    } else {
+        check(false, `no endpoint to check: none given, and the site made no JSON calls under ${health.target.apiBase} during warmup - `
+            + 'run node test.js --discover, then node test.js /api/<endpoint>');
+        await printObserved(c);
+    }
     await checkErrors(c);
-    await checkLegacy(c, process.env.LEGACY_URL || 'https://hulusport.com/');
+    await checkLegacy(c, process.env.LEGACY_URL || health.target.homeUrl);
     await checkOperationalEndpoints(c);
 
     if (QUICK) {
         skip('pacing checks skipped (--quick)');
+    } else if (!cases.length) {
+        skip('pacing checks skipped: no endpoint to call');
     } else {
-        await checkJitter(c, '/player/casino-new/lobby/?device=desktop', 10);
-        const observed = await c.json('/api/observed');
-        const apiHost = new URL(observed.apiOrigin).host;
-        const distinct = [...new Set(observed.calls
-            .filter((call) => call.method === 'GET' && call.status === 200 && /json/.test(call.contentType) && new URL(call.url).host === apiHost)
-            .map((call) => { const u = new URL(call.url); return u.pathname + u.search; }))].slice(0, 20);
-        if (distinct.length >= 5) await checkTokenBucket(c, distinct);
-        else skip(`token bucket check skipped: only ${distinct.length} distinct API calls observed (need 5)`);
+        await checkJitter(c, cases[0], 10);
+        if (observed.length >= 5) await checkTokenBucket(c, observed.slice(0, 20));
+        else skip(`token bucket check skipped: only ${observed.length} distinct API calls observed (need 5)`);
     }
     skip('not run against the live site (they need control over upstream): proxy benching and fallback, '
         + 'the 403/429 backoff sequence, cookies across a restart - run: node test.js --mock');
 }
 
 // ---------------------------------------------------------------------------
-// Mock: own upstream, own proxy instances
+// Discover: candidate endpoints on the live target (prints, never fails)
 // ---------------------------------------------------------------------------
 
-async function mockBasicsAndPacing({ upstream, launch, direct, ports }) {
+async function runDiscoverLive() {
+    console.log('Running scripts/discover.js against the live target (one page load, like a session warmup)...\n');
+    const run = await runDiscover(ARGS.filter((a) => !['--discover', '--mock', '--quick'].includes(a)));
+    if (run.code !== 0) console.log(`\nℹ scripts/discover.js stopped early (${run.error ?? `exit ${run.code}`}) - see its messages above`);
+}
+
+// ---------------------------------------------------------------------------
+// Mock: a fake narobet.bet, own proxy instances - no live network calls
+// ---------------------------------------------------------------------------
+
+async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl }) {
     console.log('\n===== mock: basics, operational endpoints, pacing =====');
     const proxy = launch('pacing', ports.instances[0], { ...direct, REQUEST_JITTER_MS: '100-600', REQUEST_MIN_INTERVAL_MS: '300' });
     const c = client(proxy.url);
-    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up against the mock site')) return proxy.kill();
-    await checkEndpoints(c, DEFAULT_CASES);
-    await checkCache(c);
+    const health = await waitForReady(c);
+    if (!check(Boolean(health), 'proxy warmed up against the fake narobet.bet')) return proxy.kill();
+    check(health.target?.homeUrl === homeUrl && health.target?.apiBase === direct.TARGET_ORIGIN,
+        `/health target: sessions load ${health.target?.homeUrl}, API base ${health.target?.apiBase}`);
+    await checkEndpoints(c, MOCK_CASES);
+    const seen = await observedEndpoints(c);
+    check(MOCK_CASES.every((e) => seen.includes(e)), `/api/observed lists the page's own API calls with their ?endpoint= (${seen.join(', ')})`);
+    await checkCache(c, MOCK_CACHE_ENDPOINT);
+    const otherQuery = MOCK_CACHE_ENDPOINT.replace('locale=en', 'locale=am');
+    const first = await c.api(otherQuery);
+    const again = await c.api(otherQuery);
+    check(first.cache === 'MISS' && again.cache === 'HIT',
+        `another query string (${otherQuery}) -> ${first.cache}, then ${again.cache}: the rule matches the path prefix, each query is cached on its own`);
     await checkErrors(c);
-    await checkLegacy(c, direct.WARMUP_URL);
+    await checkLegacy(c, homeUrl);
     await checkOperationalEndpoints(c);
-    await checkJitter(c, '/player/plain/?jitter=1', 10);
-    await checkTokenBucket(c, Array.from({ length: 20 }, (_, i) => `/player/plain/?n=${i}`));
-    const hits = Array.from({ length: 20 }, (_, i) => upstream.hits(`/player/plain/?n=${i}`));
+    const cookie = await c.api('/api/plain/?cookie=1');
+    check(cookie.status === 200 && upstream.withClearance('/api/plain/?cookie=1') === 1,
+        "same-origin API calls carry the session's cookies (cf_clearance), like the site's own");
+    await checkJitter(c, '/api/plain/?jitter=1', 10);
+    await checkTokenBucket(c, Array.from({ length: 20 }, (_, i) => `/api/plain/?n=${i}`));
+    const hits = Array.from({ length: 20 }, (_, i) => upstream.hits(`/api/plain/?n=${i}`));
     check(hits.every((n) => n === 1), 'each of the 20 calls reached the mock API exactly once');
+    proxy.kill();
+}
+
+async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
+    console.log('\n===== mock: API on another origin, TARGET_API_BASE with a path =====');
+    const apiBase = `http://127.0.0.1:${ports.api}/api`;
+    const proxy = launch('cross-origin', ports.instances[4], {
+        ...direct, TARGET_API_BASE: apiBase, CACHE_SPORTS_PREFIX: '/sports/', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+    });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (site and API on different origins)')) return proxy.kill();
+    const before = upstream.state.apiPortRequests;
+    const r = await c.api('/sports/matches?locale=cx');
+    check(r.status === 200 && Array.isArray(r.body?.matches) && upstream.hits('/api/sports/matches?locale=cx') === 1
+        && upstream.state.apiPortRequests === before + 1, `?endpoint=/sports/matches?locale=cx -> ${r.status}, answered by ${apiBase}/sports/matches`);
+    check(/\[api\] \/api\/sports\/matches\?locale=cx -> 200 \(MISS, credentials: omit\)/.test(proxy.log()),
+        'the cross-origin call went without cookies (credentials: omit)');
+    const again = await c.api('/sports/matches?locale=cx');
+    check(again.status === 200 && again.cache === 'HIT', `CACHE_SPORTS_PREFIX=/sports/ is matched below TARGET_API_BASE -> ${again.cache}`);
+    const escape = await c.api('/../plain/');
+    check(escape.status === 400, `?endpoint=/../plain/ (out of ${apiBase}) -> ${escape.status} (expected 400)`);
     proxy.kill();
 }
 
@@ -293,15 +383,15 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
     note(`backoff steps scaled down for the test: ${steps.join('ms, ')}ms, pause 8s (defaults 5s, 15s, 60s, 10 min)`);
 
-    const config = await c.api(CACHE_CHECK_ENDPOINT, '&fresh=1');
-    check(config.status === 200, 'cached a config response before the blocks start');
-    await sleep(800); // its (scaled) 0.6s TTL is over: only a stale copy is left
+    const matches = await c.api(MOCK_CACHE_ENDPOINT, '&fresh=1');
+    check(matches.status === 200, 'cached a match list before the blocks start');
+    await sleep(800); // its (scaled) TTL is over: only a stale copy is left
 
     section('upstream answers 403 to everything');
     upstream.setApiMode('block403');
     const statuses = [];
-    for (let i = 1; i <= 4; i++) statuses.push((await c.api(`/player/plain/?block=${i}`)).status);
-    const t = [1, 2, 3, 4].map((i) => upstream.times(`/player/plain/?block=${i}`)[0]);
+    for (let i = 1; i <= 4; i++) statuses.push((await c.api(`/api/plain/?block=${i}`)).status);
+    const t = [1, 2, 3, 4].map((i) => upstream.times(`/api/plain/?block=${i}`)[0]);
     const gaps = t.slice(1).map((time, i) => time - t[i]);
     check(statuses.every((s) => s === 502) && t.every(Boolean), `4 calls, each reached upstream and got 403 (client saw ${statuses.join(', ')})`);
     for (let i = 0; i < 3; i++) {
@@ -312,14 +402,14 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     check(/CRITICAL \[backoff\].*pausing ALL upstream calls/.test(proxy.log()), 'CRITICAL log written');
 
     section('during the pause');
-    const before = upstream.hits('/player/plain/?paused=1');
-    const uncached = await c.api('/player/plain/?paused=1');
-    check(uncached.status === 503 && Number(uncached.retryAfter) > 0 && uncached.ms < 500 && upstream.hits('/player/plain/?paused=1') === before,
+    const before = upstream.hits('/api/plain/?paused=1');
+    const uncached = await c.api('/api/plain/?paused=1');
+    check(uncached.status === 503 && Number(uncached.retryAfter) > 0 && uncached.ms < 500 && upstream.hits('/api/plain/?paused=1') === before,
         `no cached copy -> ${uncached.status} with Retry-After ${uncached.retryAfter}s in ${uncached.ms}ms, nothing sent upstream`);
-    const stale = await c.api(CACHE_CHECK_ENDPOINT);
+    const stale = await c.api(MOCK_CACHE_ENDPOINT);
     check(stale.status === 200 && stale.cache === 'STALE' && Boolean(stale.staleReason),
         `cached endpoint -> ${stale.status} X-Cache: ${stale.cache} (age ${stale.age}s, reason "${stale.staleReason}")`);
-    const fresh = await c.api(CACHE_CHECK_ENDPOINT, '&fresh=1');
+    const fresh = await c.api(MOCK_CACHE_ENDPOINT, '&fresh=1');
     check(fresh.status === 503, `&fresh=1 never gets stale data -> ${fresh.status}`);
     const metrics = await c.json('/metrics');
     check(metrics.totals.upstream4xx['403'] === 4, `/metrics counted ${metrics.totals.upstream4xx['403']} upstream 403s`);
@@ -336,9 +426,9 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
         return false;
     })();
     check(reopened, 'gate open again when the pause ends');
-    for (let i = 1; i <= 4; i++) await c.api(`/player/plain/?ok=${i}`);
+    for (let i = 1; i <= 4; i++) await c.api(`/api/plain/?ok=${i}`);
     const afterFour = (await c.json('/session/status')).backoff.consecutiveBlocks;
-    await c.api('/player/plain/?ok=5');
+    await c.api('/api/plain/?ok=5');
     const afterFive = (await c.json('/session/status')).backoff.consecutiveBlocks;
     check(afterFour === 4 && afterFive === 0, `block count after 4 successes: ${afterFour}, after 5: ${afterFive} (expected 4, then 0)`);
     proxy.kill();
@@ -351,9 +441,9 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     fs.writeFileSync(proxyFile, ['# test proxies', ...ports.proxies.map((port) => `http://user:pass@127.0.0.1:${port}`)].join('\n'));
     upstream.setProxyMode(0, 'dead');
     const proxy = launch('pool', ports.instances[2], {
-        WARMUP_URL: `http://site.test:${ports.site}/`,
-        API_ORIGIN: `http://api.test:${ports.api}`,
-        CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP site.test 127.0.0.1,MAP api.test 127.0.0.1', // so "direct" can reach the mock too
+        // A name, because Chrome never sends 127.0.0.1 through a proxy; mapped so "direct" reaches the fake site too.
+        TARGET_ORIGIN: `http://narobet.test:${ports.site}`, TARGET_HOME_PATH: '/home', CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX,
+        CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP narobet.test 127.0.0.1',
         PROXY_MODE: 'round-robin', PROXY_FILE: proxyFile, PROXY_FAIL_THRESHOLD: '2', PROXY_BENCH_MINUTES: '0.5',
         REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', WATCHDOG_INTERVAL_MS: '1000',
     });
@@ -364,7 +454,7 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     const vias = [];
     const codes = [];
     for (let i = 0; i < 9; i++) {
-        const r = await c.api(`/player/plain/?rr=${i}`);
+        const r = await c.api(`/api/plain/?rr=${i}`);
         codes.push(r.status);
         vias.push(r.proxy);
     }
@@ -384,7 +474,7 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     check(unbench.status === 200 && unbench.body.unbenched === 1, `POST /health/proxies/${p1}/unbench -> ${unbench.status}`);
     const p1Before = upstream.state.proxies[0].requests;
     const after = [];
-    for (let i = 0; i < 4; i++) after.push(await c.api(`/player/plain/?again=${i}`));
+    for (let i = 0; i < 4; i++) after.push(await c.api(`/api/plain/?again=${i}`));
     check(after.every((r) => r.status === 200 && r.proxy !== p1), `4 calls answered 200 via ${after.map((r) => r.proxy).join(', ')}`);
     check(upstream.state.proxies[0].requests > p1Before, `${p1} was tried again and failed over`);
 
@@ -396,7 +486,7 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     const transition = [];
     const giveUpAt = Date.now() + 30_000;
     for (let i = 0; !fallback && Date.now() < giveUpAt; i++) {
-        const r = await c.api(`/player/plain/?fb=${i}`);
+        const r = await c.api(`/api/plain/?fb=${i}`);
         if (r.proxy === 'fallback' && r.status === 200) fallback = r;
         else {
             transition.push(r.status);
@@ -412,7 +502,7 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     section('a proxy recovers');
     upstream.setProxyMode(1, 'ok');
     await c.post(`/health/proxies/${p2}/unbench`);
-    const recovered = await c.api('/player/plain/?recovered=1');
+    const recovered = await c.api('/api/plain/?recovered=1');
     check(recovered.status === 200 && recovered.proxy === p2, `after unbenching ${p2}: 200 via ${recovered.proxy}`);
 
     section('reload proxies.txt without a restart');
@@ -471,25 +561,73 @@ async function mockPersistence({ upstream, launch, direct, ports, tmp }) {
     check(/not restoring saved cookies - saved cf_clearance expired/.test(fourth.log()) && upstream.state.challengeServes > challengesAfterFirst,
         'expired cf_clearance skipped, challenge solved again');
     fourth.kill();
+    await sleep(500);
+
+    section('cookies saved for another site are not restored (TARGET_ORIGIN changed)');
+    const foreign = JSON.parse(fs.readFileSync(cookiesFile, 'utf8'));
+    for (const cookie of foreign.routes.direct.cookies) {
+        cookie.domain = '.old-target.example';
+        if (cookie.name === 'cf_clearance') cookie.expires = Math.floor(Date.now() / 1000) + 3600;
+    }
+    fs.writeFileSync(cookiesFile, JSON.stringify(foreign));
+    const challengesBeforeFifth = upstream.state.challengeServes;
+    const fifth = launch('persist-5', ports.instances[3], env);
+    c = client(fifth.url);
+    check(Boolean(await waitForReady(c)), 'fifth start warmed up');
+    s = await c.json('/session/status');
+    check(/not restoring the saved clearance of old-target\.example/.test(fifth.log()) && !s.cookiesRestoredFromDisk
+        && upstream.state.challengeServes > challengesBeforeFifth, "the old site's clearance is skipped, the new target's challenge solved");
+    fifth.kill();
+}
+
+async function mockDiscovery({ ports, tmp }) {
+    console.log('\n===== mock: scripts/discover.js against the fake site =====');
+    const run = await runDiscover(['--json', '--wait-ms', '1500'], {
+        TARGET_ORIGIN: `http://127.0.0.1:${ports.site}`, TARGET_HOME_PATH: '/home',
+        STATE_DIR: path.join(tmp, 'discover'), PROXY_ENV_FILE: path.join(tmp, 'no-such.env'),
+    });
+    let result = null;
+    try { result = JSON.parse(run.out); } catch { /* checked next */ }
+    if (!check(run.code === 0 && Boolean(result), `discover.js finished (exit ${run.code}) and printed its result as JSON`)) return;
+    const listed = (p) => result.candidates.find((x) => x.path === p);
+    const big = listed('/api/sports/events?locale=en');
+    check(Boolean(big) && big.method === 'GET' && big.bytes > 20 * 1024 && big.endpoint === '/api/sports/events?locale=en'
+        && /^object \{ events: array\(250\)/.test(big.shape),
+    `the large JSON endpoint is listed: ${big ? `${big.method} ${big.path}, ${(big.bytes / 1024).toFixed(1)} KB, ${big.shape}` : 'missing'}`);
+    check(!listed('/api/sports/matches?locale=en'), 'the small match list (under 20 KB) is left out');
+    check(result.page?.challenge === true, 'the challenge was waited out before listening');
 }
 
 async function runMock() {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-hulu1-test-'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-z1-test-'));
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
-    const ports = { site: base, api: base + 1, proxies: [base + 11, base + 12, base + 13], instances: [base + 21, base + 22, base + 23, base + 24] };
-    console.log(`Mock run: site :${ports.site}, API :${ports.api}, proxies :${ports.proxies.join(', :')}, proxy instances :${ports.instances.join(', :')}`);
+    const ports = {
+        site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25],
+    };
+    console.log(`Mock run: fake narobet.bet on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
+        + `proxy instances :${ports.instances.join(', :')}`);
     console.log(`Logs and state: ${tmp}`);
-    const upstream = await startMockUpstream({ sitePort: ports.site, apiPort: ports.api, proxyPorts: ports.proxies });
+    let upstream;
+    try {
+        upstream = await startMockUpstream({ sitePort: ports.site, apiPort: ports.api, proxyPorts: ports.proxies });
+    } catch (err) {
+        fs.rmSync(tmp, { recursive: true, force: true });
+        throw new Error(`${err.message} - choose other ports with MOCK_SITE_PORT / MOCK_PORT_BASE`);
+    }
     const started = [];
     const launch = (name, port, env, opts = {}) => {
         const proc = startProcess({ root: ROOT, port, env: { STATE_DIR: path.join(tmp, name), ...env }, logFile: path.join(tmp, `${name}.log`), ...opts });
         started.push(proc);
         return proc;
     };
-    const direct = { WARMUP_URL: `http://127.0.0.1:${ports.site}/`, API_ORIGIN: `http://127.0.0.1:${ports.api}` };
-    const ctx = { upstream, launch, direct, ports, tmp };
+    const siteOrigin = `http://127.0.0.1:${ports.site}`;
+    const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: '/home', CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
+    const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}/home` };
+    const scenarios = DISCOVER ? [mockDiscovery]
+        : [mockBasicsAndPacing, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery];
     try {
-        for (const scenario of [mockBasicsAndPacing, mockBackoff, mockProxyPool, mockPersistence]) {
+        for (const scenario of scenarios) {
             try {
                 await scenario(ctx);
             } catch (err) {
@@ -509,10 +647,12 @@ async function runMock() {
 // ---------------------------------------------------------------------------
 
 try {
-    if (MODE === 'mock') await runMock();
+    if (DISCOVER && MODE !== 'mock') await runDiscoverLive();
+    else if (MODE === 'mock') await runMock();
     else await runLive();
 } catch (err) {
     check(false, `test run aborted: ${err.stack || err.message}`);
 }
+if (DISCOVER && MODE !== 'mock') process.exit(0); // discovery against the live target only reports
 console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed');
 process.exit(failures ? 1 : 0);

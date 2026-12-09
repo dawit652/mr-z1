@@ -18,7 +18,11 @@ test('defaults match the documented values', () => {
     assert.equal(c.BLOCK_WARN_PCT, 5);
     assert.equal(c.BLOCK_WARN_WINDOW_MS, 5 * 60_000);
     assert.equal(c.COOKIE_SAVE_INTERVAL_MS, 10 * 60_000);
-    assert.equal(c.API_ORIGIN, 'https://api.hulusport.com');
+    assert.equal(c.TARGET_ORIGIN, 'https://narobet.bet');
+    assert.equal(c.TARGET_HOME_PATH, '/home');
+    assert.equal(c.TARGET_HOME_URL, 'https://narobet.bet/home');
+    assert.equal(c.TARGET_API_BASE, 'https://narobet.bet');
+    assert.equal(c.CACHE_SPORTS_PREFIX, '');
     assert.equal(c.COOKIES_FILE, path.join(ROOT, '.proxy-state', 'cookies.json'));
     assert.equal(c.PROXY_FILE, path.join(ROOT, 'proxies.txt'));
 });
@@ -37,7 +41,7 @@ test('invalid values are rejected with the setting name in the message', () => {
         { REQUEST_JITTER_MS: '2000-500' }, { REQUEST_JITTER_MS: 'lots' }, { REQUEST_MIN_INTERVAL_MS: '-1' },
         { PROXY_MODE: 'sometimes' }, { PORT: '0' }, { PORT: '70000' }, { PORT: '80.5' },
         { BLOCK_BACKOFF_STEPS_MS: '5000,x' }, { PROXY_BENCH_MINUTES: '0' }, { PROXY_WARM_ON_START: 'maybe' },
-        { API_ORIGIN: 'ftp://x' }, { HOST: '0.0.0.0' },
+        { TARGET_ORIGIN: 'ftp://x' }, { HOST: '0.0.0.0' },
     ];
     for (const env of bad) {
         const name = Object.keys(env)[0];
@@ -49,10 +53,42 @@ test('an exposed HOST is allowed with a token', () => {
     assert.equal(loadConfig({ HOST: '0.0.0.0', PROXY_TOKEN: 't' }).HOST, '0.0.0.0');
 });
 
-test('API_ORIGIN is normalised to an origin; modes are case-insensitive', () => {
-    const c = loadConfig({ API_ORIGIN: 'https://api.example.com/some/path', PROXY_MODE: 'Round-Robin' });
-    assert.equal(c.API_ORIGIN, 'https://api.example.com');
+test('TARGET_API_BASE keeps its path without the trailing slash; modes are case-insensitive', () => {
+    const c = loadConfig({ TARGET_API_BASE: 'https://api.example.com/some/path/', PROXY_MODE: 'Round-Robin' });
+    assert.equal(c.TARGET_API_BASE, 'https://api.example.com/some/path');
     assert.equal(c.PROXY_MODE, 'round-robin');
+});
+
+test('target settings: the API base follows TARGET_ORIGIN; the home URL joins origin and path', () => {
+    const c = loadConfig({ TARGET_ORIGIN: 'http://127.0.0.1:9911/', TARGET_HOME_PATH: '/sports?lang=en' });
+    assert.equal(c.TARGET_ORIGIN, 'http://127.0.0.1:9911');
+    assert.equal(c.TARGET_HOME_URL, 'http://127.0.0.1:9911/sports?lang=en');
+    assert.equal(c.TARGET_API_BASE, 'http://127.0.0.1:9911');
+});
+
+test('target settings that would point somewhere unintended are rejected', () => {
+    const bad = [
+        { TARGET_ORIGIN: 'https://narobet.bet/home' }, { TARGET_ORIGIN: 'https://narobet.bet/?x=1' }, { TARGET_ORIGIN: 'not a url' },
+        { TARGET_HOME_PATH: 'home' }, { TARGET_HOME_PATH: '//evil.example/x' }, { TARGET_HOME_PATH: '/\\evil.example' },
+        { TARGET_API_BASE: 'https://narobet.bet/api?x=1' }, { TARGET_API_BASE: 'ftp://narobet.bet' },
+        { CACHE_SPORTS_PREFIX: 'api/sports' }, { CACHE_SPORTS_PREFIX: '/api/sports?locale=en' }, { CACHE_SPORTS_TTL_MS: '-1' },
+    ];
+    for (const env of bad) {
+        const name = Object.keys(env)[0];
+        assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
+    }
+});
+
+test('the replaced WARMUP_URL / API_ORIGIN settings stop startup and name their replacement', () => {
+    assert.throws(() => loadConfig({ WARMUP_URL: 'https://hulusport.com/' }), (err) => err instanceof ConfigError && /WARMUP_URL.*TARGET_ORIGIN/.test(err.message));
+    assert.throws(() => loadConfig({ API_ORIGIN: 'https://api.hulusport.com' }), (err) => err instanceof ConfigError && /API_ORIGIN.*TARGET_API_BASE/.test(err.message));
+});
+
+test('the sports cache rule takes a path prefix and TTLs', () => {
+    const c = loadConfig({ CACHE_SPORTS_PREFIX: '/api/sports/', CACHE_SPORTS_TTL_MS: '5000', CACHE_SPORTS_STALE_MS: '0' });
+    assert.equal(c.CACHE_SPORTS_PREFIX, '/api/sports/');
+    assert.equal(c.CACHE_SPORTS_TTL_MS, 5000);
+    assert.equal(c.CACHE_SPORTS_STALE_MS, 0);
 });
 
 test('the old UPSTREAM_RPS setting produces a warning, not an error', () => {
