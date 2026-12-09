@@ -1,0 +1,7 @@
+# Copy to proxies.txt and set PROXY_MODE in proxy.env (see deploy/README.md).
+# One proxy per line: http://user:password@host:port   (https:// works too; SOCKS does not)
+# Lines starting with # are ignored, and "  # note" after a proxy is allowed.
+# Special characters in user or password must be URL-encoded:  @ -> %40   : -> %3A   # -> %23   / -> %2F
+#
+# http://user:password@203.0.113.10:8000
+# http://user:password@203.0.113.11:8000   # backup provider

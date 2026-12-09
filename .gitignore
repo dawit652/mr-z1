@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Secrets and runtime state - never commit these
+proxy.env
+proxies.txt
+.proxy-state/
+cookies*.json
+*.tmp
+
+# Logs
+logs/
+*.log
+
+# Python
+__pycache__/
+*.pyc

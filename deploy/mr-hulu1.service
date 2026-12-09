@@ -1,0 +1,28 @@
+# systemd unit for Linux servers: starts mr-hulu1 at boot and restarts it if it ever stops.
+# Paths assume the project is in /opt/mr-hulu1 and runs as user "mrhulu1" - see deploy/README.md.
+#
+#   sudo cp deploy/mr-hulu1.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mr-hulu1
+#   journalctl -u mr-hulu1 -f        (also /opt/mr-hulu1/logs/proxy-<port>.log)
+
+[Unit]
+Description=mr-hulu1 API proxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mrhulu1
+WorkingDirectory=/opt/mr-hulu1
+# Settings: /opt/mr-hulu1/proxy.env (see proxy.env.example)
+ExecStart=/usr/bin/node /opt/mr-hulu1/start.js
+Restart=always
+RestartSec=5
+# Exit code 78 = unsafe configuration (e.g. HOST exposed without PROXY_TOKEN): fix it instead of looping.
+RestartPreventExitStatus=78
+# On stop, SIGTERM goes to start.js only; it shuts proxy.js and Chrome down cleanly. Leftovers are killed after 30s.
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

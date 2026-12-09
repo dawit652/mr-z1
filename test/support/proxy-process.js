@@ -1,0 +1,46 @@
+// Starts proxy.js (or start.js) as a child process for `node test.js --mock`, with a clean environment.
+import { spawn, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// Settings from the developer's shell or proxy.env must not leak into test instances.
+const SETTINGS = [
+    'PORT', 'HOST', 'PROXY_TOKEN', 'WARMUP_URL', 'API_ORIGIN', 'CHROME_EXTRA_ARGS', 'TIMEOUT_MS', 'MAX_PAGES', 'MAX_QUEUE',
+    'REQUEST_JITTER_MS', 'REQUEST_MIN_INTERVAL_MS', 'BREAKER_THRESHOLD', 'BREAKER_OPEN_MS', 'BLOCK_BACKOFF_STEPS_MS',
+    'BLOCK_PAUSE_MS', 'BLOCK_RESET_AFTER_OK', 'PAUSE_STALE_MAX_MIN', 'BLOCK_WARN_PCT', 'BLOCK_WARN_WINDOW_MIN',
+    'BLOCK_WARN_MIN_SAMPLES', 'PROXY_MODE', 'PROXY_FILE', 'PROXY_BENCH_MINUTES', 'PROXY_FAIL_THRESHOLD',
+    'PROXY_WARM_ON_START', 'SESSION_MAX_AGE_MIN', 'BROWSER_MAX_AGE_H', 'WATCHDOG_INTERVAL_MS', 'PROBE_TIMEOUT_MS',
+    'CACHE_MAX_MB', 'CACHE_TTL_SCALE', 'STATE_DIR', 'COOKIES_FILE', 'COOKIE_SAVE_INTERVAL_MIN', 'LOG_DIR',
+    'UPSTREAM_RPS', 'UPSTREAM_BURST', 'PROXY_ENV_FILE', 'SUPERVISOR_CHECK_MS', 'SUPERVISOR_GRACE_MS',
+];
+
+export function killTree(pid) {
+    if (!pid) return;
+    try {
+        if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+        else process.kill(pid, 'SIGKILL');
+    } catch { /* already gone */ }
+}
+
+/** ipc: true lets stop() shut it down gracefully (what start.js does). */
+export function startProcess({ root, script = 'proxy.js', port, env = {}, logFile, ipc = false }) {
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !SETTINGS.includes(key)));
+    const fd = fs.openSync(logFile, 'a');
+    const child = spawn(process.execPath, [path.join(root, script)], {
+        cwd: root,
+        env: { ...clean, PROXY_ENV_FILE: path.join(path.dirname(logFile), 'no-such.env'), PORT: String(port), ...env },
+        stdio: ipc ? ['ignore', fd, fd, 'ipc'] : ['ignore', fd, fd],
+    });
+    const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+    return {
+        url: `http://127.0.0.1:${port}`,
+        pid: child.pid,
+        exited,
+        log: () => fs.readFileSync(logFile, 'utf8'),
+        stop: () => {
+            if (child.connected) child.send({ cmd: 'shutdown' });
+            return exited;
+        },
+        kill: () => killTree(child.pid),
+    };
+}

@@ -1,0 +1,3 @@
+* text=auto
+# systemd reads the unit file on Linux: keep Unix line endings even when the repo is checked out on Windows
+*.service text eol=lf
