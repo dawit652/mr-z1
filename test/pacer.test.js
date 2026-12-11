@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
-import { TokenBucket, Pacer, PacingQueueFull } from '../pacer.js';
+import { CallBudget, TokenBucket, Pacer, PacingQueueFull } from '../pacer.js';
 
 /** Virtual clock: sleep() advances time instantly, so timing is exact and the test is fast. */
 function virtualClock() {
@@ -95,4 +95,39 @@ test('pacer: stats report the settings and recent calls', async () => {
     assert.deepEqual(stats.jitterMs, [1, 2]);
     assert.equal(stats.recent.length, 2);
     assert.equal(stats.recent[1].n, 2);
+});
+
+test('budget: at most max calls in any window; the next one fits when the oldest leaves it', () => {
+    let t = 0;
+    const budget = new CallBudget({ max: 3, windowMs: 300_000, now: () => t });
+    assert.equal(budget.take(), 0);
+    t = 1_000;
+    assert.equal(budget.take(), 0);
+    t = 2_000;
+    assert.equal(budget.take(), 0);
+    t = 60_000;
+    assert.equal(budget.take(), 240_000); // the call at 0 leaves at 300 000
+    assert.deepEqual(budget.snapshot(), { maxCalls: 3, windowMin: 5, used: 3, nextFreeInSec: 240, refused: 0 });
+    t = 300_000;
+    assert.equal(budget.take(), 0); // the slot of the call at 0
+    assert.equal(budget.take(), 1_000); // the call at 1 000 is still in
+    t = 302_000;
+    assert.equal(budget.take(), 0);
+    assert.equal(budget.snapshot().used, 2); // the calls at 1 000 and 2 000 have left the window
+});
+
+test('budget: a refused take books nothing', () => {
+    let t = 0;
+    const budget = new CallBudget({ max: 1, windowMs: 10_000, now: () => t });
+    budget.take();
+    for (let i = 0; i < 5; i++) assert.ok(budget.take() > 0);
+    t = 10_000;
+    assert.equal(budget.take(), 0);
+    assert.equal(budget.snapshot().used, 1);
+});
+
+test('budget: max 0 means no limit', () => {
+    const budget = new CallBudget({ max: 0 });
+    for (let i = 0; i < 1000; i++) assert.equal(budget.take(), 0);
+    assert.deepEqual(budget.snapshot(), { maxCalls: 0, windowMin: 5, used: 0, nextFreeInSec: 0, refused: 0 });
 });

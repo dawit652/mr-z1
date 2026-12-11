@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import express from 'express';
 import puppeteer from 'puppeteer';
 import { config, ROOT } from './config/env.js';
-import { Pacer, PacingQueueFull } from './pacer.js';
+import { CallBudget, Pacer, PacingQueueFull } from './pacer.js';
 import { ProxyPool } from './proxy-pool.js';
 import { Telemetry } from './telemetry.js';
 import { BlockBackoff, parseRetryAfter } from './session.js';
@@ -102,6 +102,7 @@ function killProcessTree(pid) {
 // ---------------------------------------------------------------------------
 
 const pacer = new Pacer({ jitterMs: config.REQUEST_JITTER_MS, minIntervalMs: config.REQUEST_MIN_INTERVAL_MS });
+const budget = new CallBudget({ max: config.UPSTREAM_MAX_CALLS, windowMs: config.UPSTREAM_WINDOW_MS });
 const telemetry = new Telemetry({
     windowMs: config.BLOCK_WARN_WINDOW_MS, warnPct: config.BLOCK_WARN_PCT, minSamples: config.BLOCK_WARN_MIN_SAMPLES, logger,
 });
@@ -925,6 +926,29 @@ async function fetchInSession(session, url, budgetMs, credentials) {
 }
 
 /** Waits out a short 403/429 backoff when it fits this request's budget; otherwise throws UpstreamPausedError. */
+/**
+ * Books one of the UPSTREAM_MAX_CALLS calls allowed per UPSTREAM_WINDOW_MIN, waiting for one when that fits this
+ * request's time. Otherwise 503 at once and nothing goes out. A cached copy still inside its rule's normal stale window
+ * may stand in (/api/fetch, not the longer pause window): Nahubet's match lists, asked every 5 minutes, always have one,
+ * so its reads go on; match details are re-read every 10 minutes or more, so theirs are older and their caller sees
+ * they were not re-read (Nahubet stops its detail reads for that round and keeps its last prices, with their real age).
+ */
+async function passBudget(left) {
+    for (;;) {
+        const waitMs = budget.take();
+        if (waitMs === 0) return;
+        if (waitMs > left() - 1500) {
+            budget.refused++;
+            const window = `${budget.windowMs / 60_000} min`;
+            logEvery(60_000, 'budget', log, `[budget] ${budget.max} calls to the site in the last ${window} - further calls get 503 `
+                + `until one fits again (next in ${Math.ceil(waitMs / 1000)}s)`);
+            throw Object.assign(new HttpError(503, `upstream call budget used up (${budget.max} calls in ${window}); next call fits in `
+                + `${Math.ceil(waitMs / 1000)}s`, {}, retryAfter(waitMs)), { budget: true });
+        }
+        await sleep(waitMs);
+    }
+}
+
 async function passBlockGate(left) {
     for (;;) {
         const gate = backoff.check();
@@ -990,6 +1014,7 @@ async function attempt(route, url, left, credentials, endpointKey, track, { afte
         }
     };
     let session = await getSession(route);
+    await passBudget(left);
     await pace();
     track.reached = true;
     const t0 = performance.now();
@@ -1000,6 +1025,7 @@ async function attempt(route, url, left, credentials, endpointKey, track, { afte
         if (!PAGE_GONE.test(err.message)) throw err;
         // The page reloaded, crashed or was replaced under this call: once more on the current session.
         session = await getSession(route);
+        await passBudget(left);
         await pace();
         r = await fetchInSession(session, url, Math.max(1000, left()), credentials);
     }
@@ -1411,6 +1437,7 @@ app.get('/health', (req, res) => {
             lastSuccessSecAgo: breaker.lastSuccessAt ? Math.round((now - breaker.lastSuccessAt) / 1000) : null,
             backoff: backoff.snapshot(),
             pacing: { minIntervalMs: config.REQUEST_MIN_INTERVAL_MS, jitterMs: config.REQUEST_JITTER_MS, waiting: pacer.bucket.waiting },
+            budget: budget.snapshot(),
         },
         proxies: {
             mode: proxies.mode, total: proxies.total, available: proxies.available, benched: proxies.benched,
@@ -1510,6 +1537,7 @@ app.get('/metrics', (req, res) => {
         circuitBreaker: { state: breaker.state, trips: breaker.trips, failuresInARow: breaker.failures },
         backoff: backoff.snapshot(),
         pacing: pacer.stats(),
+        budget: budget.snapshot(),
         cache: {
             entries: cache.entries.size, sizeMb: Number((cache.bytes / 1048576).toFixed(2)),
             hits: cache.hits, misses: cache.misses, coalesced: cache.coalesced, staleServed: cache.staleServed,
@@ -1664,6 +1692,7 @@ server = app.listen(PORT, HOST, async (err) => {
     if (!config.CACHE_SPORTS_PREFIX) log('[cache] no rule for the sports endpoint yet - set CACHE_SPORTS_PREFIX once node scripts/discover.js has found it');
     const [jitterLo, jitterHi] = config.REQUEST_JITTER_MS;
     log(`[pacing] ${jitterLo}-${jitterHi}ms jitter and at least ${config.REQUEST_MIN_INTERVAL_MS}ms between upstream calls; `
+        + `${config.UPSTREAM_MAX_CALLS ? `at most ${config.UPSTREAM_MAX_CALLS} calls in any ${config.UPSTREAM_WINDOW_MS / 60_000} min; ` : ''}`
         + `403/429 backoff ${config.BLOCK_BACKOFF_STEPS_MS.map((ms) => `${ms / 1000}s`).join(' -> ')} -> pause ${config.BLOCK_PAUSE_MS / 60_000} min`);
     if (cookiesOnDisk) log(`[cookies] read ${relative(cookiesOnDisk.file)} (${cookiesOnDisk.routes.join(', ') || 'empty'})`);
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it

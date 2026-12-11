@@ -147,6 +147,10 @@ export function loadConfig(env = process.env) {
         // Pacing (pacer.js)
         REQUEST_JITTER_MS: range('REQUEST_JITTER_MS', [500, 2000]),
         REQUEST_MIN_INTERVAL_MS: number('REQUEST_MIN_INTERVAL_MS', 800, { min: 0 }),
+        // At most UPSTREAM_MAX_CALLS API calls to the site in any UPSTREAM_WINDOW_MIN minutes (0 = no cap). narobet.bet banned
+        // the server for 15-25 min after ~40 calls every 5 min (11 Dec 2026), even with the calls well spaced.
+        UPSTREAM_MAX_CALLS: number('UPSTREAM_MAX_CALLS', 25, { min: 0, integer: true }),
+        UPSTREAM_WINDOW_MS: number('UPSTREAM_WINDOW_MIN', 5, { min: 0, above: true }) * 60_000,
         // Circuit breaker (network errors, timeouts, 5xx/non-JSON answers)
         BREAKER_THRESHOLD: number('BREAKER_THRESHOLD', 5, { min: 1, integer: true }),
         BREAKER_OPEN_MS: number('BREAKER_OPEN_MS', 30_000, { min: 1 }),

@@ -297,10 +297,14 @@ async function runLive() {
     await checkLegacy(c, process.env.LEGACY_URL || health.target.homeUrl);
     await checkOperationalEndpoints(c);
 
+    const cap = health.upstream?.budget?.maxCalls;
     if (QUICK) {
         skip('pacing checks skipped (--quick)');
     } else if (!cases.length) {
         skip('pacing checks skipped: no endpoint to call');
+    } else if (cap && cap < 40) {
+        skip(`pacing checks skipped: they make about 30 upstream calls, more than UPSTREAM_MAX_CALLS=${cap} allows `
+            + '(and they would use up the budget the real callers need)');
     } else {
         await checkJitter(c, cases[0], 10);
         if (observed.length >= 5) await checkTokenBucket(c, observed.slice(0, 20));
@@ -373,6 +377,7 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     const proxy = launch('cross-origin', ports.instances[4], {
         ...direct, TARGET_API_BASE: apiBase, CACHE_SPORTS_PREFIX: '/sports/fixtures', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
         TARGET_PARK_PATH: '/favicon.ico', // not a plain file of the mock site (404): sessions must stay on /home
+        UPSTREAM_MAX_CALLS: '3', UPSTREAM_WINDOW_MIN: '2', CACHE_SPORTS_TTL_MS: '2000', // a call budget small enough to use up here
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (site and API on different origins)')) return proxy.kill();
@@ -389,6 +394,22 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     check(again.status === 200 && again.cache === 'HIT', `CACHE_SPORTS_PREFIX=/sports/fixtures is matched below TARGET_API_BASE -> ${again.cache}`);
     const escape = await c.api('/../plain/');
     check(escape.status === 400, `?endpoint=/../plain/ (out of ${apiBase}) -> ${escape.status} (expected 400)`);
+
+    section('call budget: at most 3 upstream calls in 2 min (UPSTREAM_MAX_CALLS / UPSTREAM_WINDOW_MIN)');
+    const second = await c.api('/plain/?budget=1');
+    const third = await c.api('/plain/?budget=2');
+    check(second.status === 200 && third.status === 200, `calls 2 and 3 -> ${second.status}, ${third.status}`);
+    const over = await c.api('/plain/?budget=3');
+    check(over.status === 503 && Number(over.retryAfter) > 0 && over.ms < 1000 && upstream.hits('/api/plain/?budget=3') === 0,
+        `call 4 -> ${over.status} with Retry-After ${over.retryAfter}s in ${over.ms}ms, nothing sent upstream (${over.body?.error})`);
+    await sleep(2100); // the fixture list stored by the first call is past its TTL (2 s), inside its stale window (2 min)
+    const stale = await c.api(endpoint);
+    check(stale.status === 200 && stale.cache === 'STALE' && /call budget used up/.test(stale.staleReason ?? ''),
+        `a recent cached copy stands in over the budget -> ${stale.status} X-Cache: ${stale.cache} ("${stale.staleReason}"), like Nahubet's lists`);
+    const budgetHealth = await c.json('/health');
+    const b = budgetHealth.upstream?.budget;
+    check(b?.maxCalls === 3 && b.used === 3 && b.nextFreeInSec > 0 && budgetHealth.status === 'ready' && /\[budget\] 3 calls to the site/.test(proxy.log()),
+        `/health: budget ${b?.used}/${b?.maxCalls}, next free in ${b?.nextFreeInSec}s, status ${budgetHealth.status}; logged once`);
     proxy.kill();
 }
 
@@ -662,7 +683,8 @@ async function runMock() {
     }
     const started = [];
     const launch = (name, port, env, opts = {}) => {
-        const proc = startProcess({ root: ROOT, port, env: { STATE_DIR: path.join(tmp, name), ...env }, logFile: path.join(tmp, `${name}.log`), ...opts });
+        // The checks make far more upstream calls than the default call budget allows: off unless a scenario sets it.
+        const proc = startProcess({ root: ROOT, port, env: { STATE_DIR: path.join(tmp, name), UPSTREAM_MAX_CALLS: '0', ...env }, logFile: path.join(tmp, `${name}.log`), ...opts });
         started.push(proc);
         return proc;
     };

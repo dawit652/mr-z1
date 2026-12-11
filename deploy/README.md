@@ -250,6 +250,8 @@ curl -s 127.0.0.1:8080/metrics
   type, Retry-After, page title or message).
 - `circuitBreaker`: `closed` is normal; `open` means repeated network errors, timeouts or 5xx.
 - `pacing`: `minIntervalMs`, `jitterMs`, how many calls are `waiting`, and the most recent ones.
+- `budget`: the call cap - `maxCalls` per `windowMin`, how many are `used` now, `nextFreeInSec` when full, and how
+  many calls it has `refused` since start (also under `upstream.budget` in `/health`).
 - `proxies`: mode, available/benched, and whether calls are falling back to direct.
 
 What to do about common patterns:
@@ -261,7 +263,24 @@ What to do about common patterns:
 | `upstream4xx` has `404` | An endpoint moved | Compare with `GET /api/observed`, or run `node scripts/discover.js` |
 | `upstreamErrors` / `upstreamTimeouts` rising | Network or proxy trouble | `GET /health/proxies` - look for `failing` / `benched` |
 | `pacing.waiting` stays high | More uncached calls than the pace allows | Longer cache times, fewer distinct endpoints, or a smaller `REQUEST_MIN_INTERVAL_MS` if the site tolerates it |
+| `[budget] 25 calls to the site in the last 5 min` | Callers ask for more than the cap | Normal under load: extra calls get 503 and come again next round. Raise `UPSTREAM_MAX_CALLS` only if the site has stopped refusing |
 | `latencyMs.p95` climbing | The site or a proxy is slow | Compare endpoints and proxies |
+
+## The call budget
+
+Pacing spaces calls out; the budget caps how many there are: at most `UPSTREAM_MAX_CALLS` (25) API
+calls to the site in any `UPSTREAM_WINDOW_MIN` (5) minutes, whatever the callers ask. A call that
+would go over waits when a slot frees within its time; otherwise nothing is sent, and it gets a cached
+copy still inside its rule's normal stale window (`X-Cache: STALE`, `X-Stale-Reason: upstream call
+budget used up ...`) or `503` with `Retry-After`. For Nahubet: its match lists, asked every 5 minutes,
+always have a recent copy, so its reads go on even when its results cross-check has used the budget;
+match details are re-read every 10 minutes or more, so they get the `503`, Nahubet stops its detail
+reads for that round (soonest kickoffs come first, so far-off matches wait) and its last prices keep
+their real age. Session page loads are not counted. The log says `[budget] ...` at most once a minute.
+
+Why: on 11 Dec 2026, with the session page parked, narobet.bet still banned the server for 15-25
+minutes after about 40 calls every 5 minutes - a timed ban that silence did not lift. Its block page
+is a plain `403 Forbidden`.
 
 ## How 403 / 429 are handled
 
@@ -293,7 +312,8 @@ npm run test:unit       # the modules on their own (node --test), a few seconds
 node test.js --mock     # everything against a fake narobet.bet on 127.0.0.1:9911, no live network calls
                         # (~4 min; also ports 18300-18325 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
-node test.js            # against the running proxy and the live site (about 30 extra upstream calls)
+node test.js            # against the running proxy and the live site (about 30 extra upstream calls; the
+                        # pacing checks skip themselves while UPSTREAM_MAX_CALLS is under 40)
 node test.js --quick    # live, without the pacing checks
 ```
 

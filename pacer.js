@@ -69,6 +69,49 @@ export class TokenBucket {
     }
 }
 
+/**
+ * At most `max` calls in any `windowMs` (sliding window); max 0 = no limit. take() books a call now and returns 0,
+ * or books nothing and returns how long until one fits. Pacing spaces calls out; this caps how many there are -
+ * narobet.bet bans the server's address for 15-25 minutes after too many calls in a few minutes (11 Dec 2026),
+ * however well spaced. `now` is injectable for tests.
+ */
+export class CallBudget {
+    constructor({ max = 0, windowMs = 5 * 60_000, now = Date.now } = {}) {
+        Object.assign(this, { max, windowMs, now });
+        this.times = []; // when each call in the window was booked, oldest first
+        this.refused = 0;
+    }
+
+    #prune(t) {
+        while (this.times.length && this.times[0] <= t - this.windowMs) this.times.shift();
+    }
+
+    /** Books a call and returns 0, or returns the ms until the oldest booked call leaves the window. */
+    take() {
+        if (!this.max) return 0;
+        const t = this.now();
+        this.#prune(t);
+        if (this.times.length < this.max) {
+            this.times.push(t);
+            return 0;
+        }
+        return this.times[0] + this.windowMs - t;
+    }
+
+    snapshot() {
+        const t = this.now();
+        this.#prune(t);
+        const full = this.max > 0 && this.times.length >= this.max;
+        return {
+            maxCalls: this.max,
+            windowMin: this.windowMs / 60_000,
+            used: this.times.length,
+            nextFreeInSec: full ? Math.ceil((this.times[0] + this.windowMs - t) / 1000) : 0,
+            refused: this.refused,
+        };
+    }
+}
+
 export class Pacer {
     /**
      * jitterMs: [min, max] random delay before each call. minIntervalMs: floor between call starts.

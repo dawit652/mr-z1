@@ -9,6 +9,8 @@ test('defaults match the documented values', () => {
     assert.equal(c.HOST, '127.0.0.1');
     assert.deepEqual(c.REQUEST_JITTER_MS, [500, 2000]);
     assert.equal(c.REQUEST_MIN_INTERVAL_MS, 800);
+    assert.equal(c.UPSTREAM_MAX_CALLS, 25);
+    assert.equal(c.UPSTREAM_WINDOW_MS, 5 * 60_000);
     assert.equal(c.PROXY_MODE, 'direct');
     assert.equal(c.PROXY_BENCH_MS, 10 * 60_000);
     assert.equal(c.PROXY_FAIL_THRESHOLD, 3);
@@ -44,6 +46,7 @@ test('invalid values are rejected with the setting name in the message', () => {
         { REQUEST_JITTER_MS: '2000-500' }, { REQUEST_JITTER_MS: 'lots' }, { REQUEST_MIN_INTERVAL_MS: '-1' },
         { PROXY_MODE: 'sometimes' }, { PORT: '0' }, { PORT: '70000' }, { PORT: '80.5' },
         { BLOCK_BACKOFF_STEPS_MS: '5000,x' }, { PROXY_BENCH_MINUTES: '0' }, { PROXY_WARM_ON_START: 'maybe' },
+        { UPSTREAM_MAX_CALLS: '2.5' }, { UPSTREAM_MAX_CALLS: '-1' }, { UPSTREAM_WINDOW_MIN: '0' },
         { TARGET_ORIGIN: 'ftp://x' }, { HOST: '0.0.0.0' },
     ];
     for (const env of bad) {
