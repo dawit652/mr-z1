@@ -1,5 +1,6 @@
 // Fake narobet.bet for `node test.js --mock` (no live network calls): a Next.js-style site whose /home page
-// loads JSON from its own /api/ routes, behind a Cloudflare-style challenge; the same API on a second port
+// loads JSON from its own /api/ routes and polls its live list (every second here, every 5 s on the real one),
+// behind a Cloudflare-style challenge, with a plain /robots.txt; the same API on a second port
 // (cross-origin, for TARGET_API_BASE on another host); and HTTP forward proxies (Basic auth) - each switchable
 // into failure modes, with counters the checks read. The fixtures API has the shape of narobet.bet's:
 // /api/sports/fixtures?status=SCHEDULED|LIVE|FINISHED&limit=&date=&sportSlug= -> { fixtures, pagination }.
@@ -8,6 +9,7 @@ import http from 'node:http';
 // What /home fetches, like the real one: a large fixture list (over the 20 KB scripts/discover.js lists by
 // default) and the small live list.
 export const PAGE_CALLS = ['/api/sports/fixtures?status=SCHEDULED&limit=500&date=2026-12-10&sportSlug=football', '/api/sports/live'];
+export const POLLED_CALL = '/api/sports/live'; // what /home keeps asking for while it is open
 
 const TOTAL_FIXTURES = 250;
 const LEAGUE = { id: 'league-mock', name: 'Mock League', logo: null, country: 'Mockland', sport: 'football', rank: 1 };
@@ -30,11 +32,13 @@ const hasClearance = (req) => /(^|;\s*)cf_clearance=/.test(req.headers.cookie ||
 export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], proxyAuth = 'user:pass' }) {
     const state = {
         apiMode: 'ok',         // ok | block403 | block429
+        pageMode: 'ok',        // ok | block403: every page (not /api/) answers 403 "Access denied", like a site refusing a client
         hits: {},              // "path?query" -> API calls received (on either port)
         hitTimes: {},          // "path?query" -> [epoch ms]
         withClearance: {},     // "path?query" -> API calls that carried the cf_clearance cookie
         apiPortRequests: 0,    // API calls that came to the cross-origin port
         challengeServes: 0,    // times a page answered with its challenge (no cf_clearance cookie)
+        pageHits: {},          // page path -> requests (not /api/)
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
     };
     const servers = [];
@@ -72,9 +76,18 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     servers.push([sitePort, http.createServer((req, res) => {
         const url = new URL(req.url, 'http://x');
         if (url.pathname.startsWith('/api/')) return serveApi(req, res, url);
+        state.pageHits[url.pathname] = (state.pageHits[url.pathname] || 0) + 1;
+        if (state.pageMode === 'block403') {
+            res.writeHead(403, { 'content-type': 'text/html' });
+            return res.end('<html><head><title>Access denied</title></head><body>Too many requests from your address.</body></html>');
+        }
         if (url.pathname === '/favicon.ico') {
             res.writeHead(404);
             return res.end();
+        }
+        if (url.pathname === '/robots.txt') {
+            res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+            return res.end('User-agent: *\nAllow: /\n');
         }
         const cleared = hasClearance(req);
         if (!cleared) state.challengeServes++;
@@ -82,7 +95,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         res.end(cleared
             ? `<!DOCTYPE html><html><head><title>Narobet (mock)</title></head><body><div id="__next">Sports</div>
                <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}},"page":"${url.pathname}","buildId":"mock"}</script>
-               <script>${PAGE_CALLS.map((call) => `fetch('${call}').catch(() => {});`).join(' ')}</script></body></html>`
+               <script>${PAGE_CALLS.map((call) => `fetch('${call}').catch(() => {});`).join(' ')}
+                 setInterval(() => fetch('${POLLED_CALL}').catch(() => {}), 1000);</script></body></html>`
             : `<html><head><title>Just a moment...</title></head><body><script>
                  setTimeout(() => { document.cookie = 'cf_clearance=mock' + Date.now() + '; path=/; max-age=86400'; location.reload(); }, 1000);
                </script></body></html>`);
@@ -139,6 +153,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     return {
         state,
         setApiMode: (mode) => { state.apiMode = mode; },
+        setPageMode: (mode) => { state.pageMode = mode; },
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },
         hits: (key) => state.hits[key] || 0,
         times: (key) => state.hitTimes[key] || [],

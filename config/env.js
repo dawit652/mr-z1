@@ -101,9 +101,18 @@ export function loadConfig(env = process.env) {
     }
     const TARGET_ORIGIN = origin.origin;
     const TARGET_HOME_PATH = raw('TARGET_HOME_PATH') ?? '/home';
-    const homeUrl = /^\/(?!\/)[^\s\\]*$/.test(TARGET_HOME_PATH) ? new URL(TARGET_HOME_PATH, TARGET_ORIGIN) : null;
+    const pathOnTarget = (value) => (/^\/(?!\/)[^\s\\]*$/.test(value) ? new URL(value, TARGET_ORIGIN) : null);
+    const homeUrl = pathOnTarget(TARGET_HOME_PATH);
     if (homeUrl?.origin !== TARGET_ORIGIN) {
         throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /home`);
+    }
+    // Where a warm session page waits between API calls: a plain file of the site, so the site's own scripts stop
+    // (narobet.bet's home page polls its live API every 5 s). "off" keeps the page on TARGET_HOME_PATH.
+    const TARGET_PARK_PATH = raw('TARGET_PARK_PATH') ?? '/robots.txt';
+    const parkOff = /^(off|none|0)$/i.test(TARGET_PARK_PATH);
+    const parkUrl = parkOff ? null : pathOnTarget(TARGET_PARK_PATH);
+    if (!parkOff && parkUrl?.origin !== TARGET_ORIGIN) {
+        throw new ConfigError(`TARGET_PARK_PATH=${TARGET_PARK_PATH} is invalid: expected a path starting with a single "/", e.g. /robots.txt, or off`);
     }
     const apiBase = httpUrl('TARGET_API_BASE', TARGET_ORIGIN);
     if (apiBase.search || apiBase.hash || apiBase.username || apiBase.password) {
@@ -125,6 +134,8 @@ export function loadConfig(env = process.env) {
         TARGET_ORIGIN,
         TARGET_HOME_PATH,
         TARGET_HOME_URL: homeUrl.href, // where every session starts
+        TARGET_PARK_PATH: parkOff ? 'off' : TARGET_PARK_PATH,
+        TARGET_PARK_URL: parkUrl?.href ?? null, // where it waits once warm (null: stays on the home page)
         TARGET_API_BASE: apiBase.origin + apiBase.pathname.replace(/\/+$/, ''), // /api/fetch calls this + ?endpoint=
         CHROME_PATH: raw('CHROME_PATH') ?? 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
         // Extra Chrome switches, e.g. "--host-resolver-rules=MAP a.test 127.0.0.1 --lang=en" (split before each --)
@@ -139,8 +150,9 @@ export function loadConfig(env = process.env) {
         // Circuit breaker (network errors, timeouts, 5xx/non-JSON answers)
         BREAKER_THRESHOLD: number('BREAKER_THRESHOLD', 5, { min: 1, integer: true }),
         BREAKER_OPEN_MS: number('BREAKER_OPEN_MS', 30_000, { min: 1 }),
-        // Block backoff on 403/429 (session.js)
-        BLOCK_BACKOFF_STEPS_MS: list('BLOCK_BACKOFF_STEPS_MS', [5_000, 15_000, 60_000]),
+        // Block backoff on 403/429 (session.js): narobet.bet refuses in spells of minutes, so seconds-long steps only
+        // spent refused calls and ran the count up to the 10-minute pause.
+        BLOCK_BACKOFF_STEPS_MS: list('BLOCK_BACKOFF_STEPS_MS', [60_000, 180_000]),
         BLOCK_PAUSE_MS: number('BLOCK_PAUSE_MS', 10 * 60_000, { min: 1 }),
         BLOCK_RESET_AFTER_OK: number('BLOCK_RESET_AFTER_OK', 5, { min: 1, integer: true }),
         PAUSE_STALE_MAX_MS: number('PAUSE_STALE_MAX_MIN', 60, { min: 0 }) * 60_000,
@@ -155,7 +167,9 @@ export function loadConfig(env = process.env) {
         PROXY_FAIL_THRESHOLD: number('PROXY_FAIL_THRESHOLD', 3, { min: 1, integer: true }),
         PROXY_WARM_ON_START: flag('PROXY_WARM_ON_START', true),
         // Session and browser lifecycle
-        SESSION_MAX_AGE_MS: number('SESSION_MAX_AGE_MIN', 60, { min: 0, above: true }) * 60_000,
+        // Each rebuild loads the whole home page (about 50 requests to the site). A parked page has nothing to go stale,
+        // and refusals or a challenge rebuild it sooner anyway.
+        SESSION_MAX_AGE_MS: number('SESSION_MAX_AGE_MIN', 360, { min: 0, above: true }) * 60_000,
         BROWSER_MAX_AGE_MS: number('BROWSER_MAX_AGE_H', 12, { min: 0, above: true }) * 3_600_000,
         WATCHDOG_INTERVAL_MS: number('WATCHDOG_INTERVAL_MS', 20_000, { min: 100 }),
         PROBE_TIMEOUT_MS: number('PROBE_TIMEOUT_MS', 10_000, { min: 100 }),

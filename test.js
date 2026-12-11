@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PAGE_CALLS, startMockUpstream } from './test/support/mock-upstream.js';
+import { PAGE_CALLS, POLLED_CALL, startMockUpstream } from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -335,6 +335,15 @@ async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl })
     await checkEndpoints(c, MOCK_CASES);
     const seen = await observedEndpoints(c);
     check(PAGE_CALLS.every((e) => seen.includes(e)), `/api/observed lists the page's own API calls with their ?endpoint= (${seen.join(', ')})`);
+
+    section('the warm session page is parked: the site\'s own polling stops');
+    const parked = await c.json('/health');
+    check(parked.session?.parked === true && parked.target?.parkUrl === `${direct.TARGET_ORIGIN}/robots.txt`
+        && /ready \(.*parked on \/robots\.txt\)/.test(proxy.log()), `/health: session parked on ${parked.target?.parkUrl}`);
+    const polledBefore = upstream.hits(POLLED_CALL);
+    await sleep(3000);
+    const polledAfter = upstream.hits(POLLED_CALL);
+    check(polledAfter === polledBefore, `${POLLED_CALL}, which /home polls every second: ${polledAfter - polledBefore} calls in 3s while parked (expected 0)`);
     const results = await c.api(MOCK_RESULTS);
     const finished = results.body?.fixtures ?? [];
     check(results.status === 200 && finished.length === 20 && finished.every((f) => f.status === 'FINISHED' && Number.isInteger(f.homeScore) && Number.isInteger(f.awayScore)),
@@ -363,9 +372,13 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     const apiBase = `http://127.0.0.1:${ports.api}/api`;
     const proxy = launch('cross-origin', ports.instances[4], {
         ...direct, TARGET_API_BASE: apiBase, CACHE_SPORTS_PREFIX: '/sports/fixtures', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+        TARGET_PARK_PATH: '/favicon.ico', // not a plain file of the mock site (404): sessions must stay on /home
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (site and API on different origins)')) return proxy.kill();
+    const health = await c.json('/health');
+    check(health.session?.parked === false && /session pages stay on .*\/home: .*\/favicon\.ico answered HTTP 404/.test(proxy.log()),
+        'TARGET_PARK_PATH that is no plain file (404): parking turns off with a WARN, the session stays on /home');
     const endpoint = '/sports/fixtures?status=FINISHED&limit=5&date=2026-12-09&sportSlug=football';
     const before = upstream.state.apiPortRequests;
     const r = await c.api(endpoint);
@@ -388,7 +401,7 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
-    note(`backoff steps scaled down for the test: ${steps.join('ms, ')}ms, pause 8s (defaults 5s, 15s, 60s, 10 min)`);
+    note(`backoff steps scaled down for the test: ${steps.join('ms, ')}ms, pause 8s (defaults 1 min, 3 min, then a 10-min pause)`);
 
     const fixtures = await c.api(MOCK_CACHE_ENDPOINT, '&fresh=1');
     check(fixtures.status === 200, 'cached the fixture list before the blocks start');
@@ -397,16 +410,26 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     section('upstream answers 403 to everything');
     upstream.setApiMode('block403');
     const statuses = [];
-    for (let i = 1; i <= 4; i++) statuses.push((await c.api(`/api/plain/?block=${i}`)).status);
+    let afterFirst = null;
+    for (let i = 1; i <= 4; i++) {
+        statuses.push((await c.api(`/api/plain/?block=${i}`)).status);
+        if (i === 1) afterFirst = await c.json('/health');
+    }
     const t = [1, 2, 3, 4].map((i) => upstream.times(`/api/plain/?block=${i}`)[0]);
     const gaps = t.slice(1).map((time, i) => time - t[i]);
     check(statuses.every((s) => s === 502) && t.every(Boolean), `4 calls, each reached upstream and got 403 (client saw ${statuses.join(', ')})`);
     for (let i = 0; i < 3; i++) {
         check(gaps[i] >= steps[i] - 5 && gaps[i] < steps[i] + 2000, `403 #${i + 1} -> next upstream call ${gaps[i]}ms later (expected ~${steps[i]}ms)`);
     }
+    check(afterFirst?.status === 'ready' && afterFirst.upstream?.backoff?.state === 'backoff',
+        `/health right after one refusal: ${afterFirst?.status} (backoff ${afterFirst?.upstream?.backoff?.state}) - a short backoff is no outage`);
+    check(/WARN \[backoff\] upstream answered 403 \(\/api\/plain\/: application\/json, "\{"error":"Forbidden"\}"\), 1 block\(s\) in a row/.test(proxy.log()),
+        'the refusal is logged with what the site answered');
     const status = await c.json('/session/status');
     check(status.backoff.state === 'paused' && status.backoff.consecutiveBlocks === 4, `403 #4 -> ${status.backoff.state}, ${status.backoff.consecutiveBlocks} blocks in a row`);
     check(/CRITICAL \[backoff\].*pausing ALL upstream calls/.test(proxy.log()), 'CRITICAL log written');
+    const pausedHealth = await c.json('/health');
+    check(pausedHealth.status === 'degraded', `/health during the pause: ${pausedHealth.status} (expected degraded)`);
 
     section('during the pause');
     const before = upstream.hits('/api/plain/?paused=1');
@@ -438,6 +461,20 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     await c.api('/api/plain/?ok=5');
     const afterFive = (await c.json('/session/status')).backoff.consecutiveBlocks;
     check(afterFour === 4 && afterFive === 0, `block count after 4 successes: ${afterFour}, after 5: ${afterFive} (expected 4, then 0)`);
+
+    section('a session refresh while the site refuses its pages: the working session keeps serving');
+    const healthBefore = await c.json('/health');
+    upstream.setPageMode('block403');
+    const refresh = await c.post('/session/refresh');
+    upstream.setPageMode('ok');
+    const healthAfter = await c.json('/health');
+    const error = refresh.body?.results?.[0]?.error ?? '';
+    check(refresh.status === 502 && /warmup page answered HTTP 403/.test(error), `manual refresh -> ${refresh.status} (${error})`);
+    check(healthAfter.session?.warm === true && healthAfter.session.id === healthBefore.session?.id,
+        `session #${healthAfter.session?.id} still in use (was #${healthBefore.session?.id})`);
+    check(/upstream answered 403 \(warmup \/home: "Access denied"\)/.test(proxy.log()), 'the refused warmup counts as a refusal, logged with the page title');
+    const served = await c.api('/api/plain/?afterRefusedWarmup=1');
+    check(served.status === 200, `the next API call is answered (${served.status}) once the short backoff is over`);
     proxy.kill();
 }
 
@@ -642,6 +679,7 @@ async function runMock() {
                 check(false, `${scenario.name} aborted: ${err.stack || err.message}`);
             }
             upstream.setApiMode('ok');
+            upstream.setPageMode('ok');
             upstream.state.proxies.forEach((_, i) => upstream.setProxyMode(i, 'ok'));
         }
     } finally {

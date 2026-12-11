@@ -74,6 +74,7 @@ Three settings in `proxy.env` say which site the proxy serves. Restart after cha
 |---|---|---|
 | `TARGET_ORIGIN` | `https://narobet.bet` | The site: scheme and host, no path. `/fetch?url=` only accepts URLs on it. |
 | `TARGET_HOME_PATH` | `/home` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
+| `TARGET_PARK_PATH` | `/robots.txt` | Where a warm session page then waits: a plain file of the same site, so the site's own scripts stop running (narobet.bet's home page polls its live API every 5 s, ~720 requests an hour). `off` keeps the page on the home page. If it is not a plain file (HTML, 404) the log says so and pages stay on the home page. |
 | `TARGET_API_BASE` | `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://narobet.bet/api`); endpoints can't leave it. |
 
 `WARMUP_URL` and `API_ORIGIN` from earlier versions stop the proxy at startup with a message naming
@@ -149,7 +150,7 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 
 | Endpoint | What it tells you / does |
 |---|---|
-| `GET /health` | Overall `status`: `ready`, `degraded` (circuit open, 403/429 backoff, or proxies all benched), `warming`, `down` |
+| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, or proxies all benched), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
 | `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker |
 | `GET /session/status` | Cloudflare clearance present / expiry, last verified, session age, backoff state |
 | `GET /health/proxies` | Every proxy: status, failures, bench time left, its session |
@@ -218,9 +219,12 @@ curl -s -X POST -H "X-Proxy-Admin: 1" "127.0.0.1:8080/session/refresh?resetBacko
 ```
 
 A refresh loads the target's home page (`TARGET_ORIGIN` + `TARGET_HOME_PATH`) in a new page (that
-is traffic to the site) and swaps it in when it is ready; requests keep using the old page until
-then. Sessions also refresh on their own: every
-`SESSION_MAX_AGE_MIN`, when the clearance cookie expires, and when the watchdog finds a page stuck.
+is traffic to the site: about 50 requests for narobet.bet), parks it on `TARGET_PARK_PATH`, and swaps
+it in when it is ready; requests keep using the old page until then. If the new page fails - the
+site refuses it (403/429), or Chrome had to be replaced - the old page keeps serving and the refresh
+is tried again later. Sessions also refresh on their own: every `SESSION_MAX_AGE_MIN` (6 h), when
+the clearance cookie expires, and when the watchdog finds a page stuck - never while the 403/429
+gate is closed.
 Only use `resetBackoff=1` after changing something (e.g. a new proxy or a slower pace) - otherwise
 the next calls are likely blocked again and the pause starts over.
 
@@ -241,8 +245,9 @@ curl -s 127.0.0.1:8080/metrics
 - `blockRate`: share of 403/429 among upstream answers over the last `BLOCK_WARN_WINDOW_MIN`
   minutes. Above `BLOCK_WARN_PCT` (with at least `BLOCK_WARN_MIN_SAMPLES` answers) the log gets
   `WARN [telemetry] upstream 403/429 rate is ...` - the first sign that access is degrading.
-- `backoff`: `open`, `backoff` (waiting 5s/15s/60s after a block) or `paused` (10 minutes), with
-  `consecutiveBlocks` and `retryInSec`.
+- `backoff`: `open`, `backoff` (waiting 1 min / 3 min after a refusal) or `paused` (10 minutes), with
+  `consecutiveBlocks`, `retryInSec` and `lastBlock.detail` - what the refusal said (endpoint, content
+  type, Retry-After, page title or message).
 - `circuitBreaker`: `closed` is normal; `open` means repeated network errors, timeouts or 5xx.
 - `pacing`: `minIntervalMs`, `jitterMs`, how many calls are `waiting`, and the most recent ones.
 - `proxies`: mode, available/benched, and whether calls are falling back to direct.
@@ -252,7 +257,7 @@ What to do about common patterns:
 | You see | Likely cause | Do |
 |---|---|---|
 | `WARN [telemetry] ... 403/429 rate` | The site is limiting you | Raise `REQUEST_MIN_INTERVAL_MS`, lengthen cache times, check if one proxy's IP is burned (`/health/proxies`) |
-| `CRITICAL [backoff] ... pausing ALL upstream calls` | 4 blocks in a row | Wait out the pause; investigate before `resetBackoff=1` |
+| `CRITICAL [backoff] ... pausing ALL upstream calls` | 3 refusals in a row | Wait out the pause; the `upstream answered 403 (...)` lines say what refused you; investigate before `resetBackoff=1` |
 | `upstream4xx` has `404` | An endpoint moved | Compare with `GET /api/observed`, or run `node scripts/discover.js` |
 | `upstreamErrors` / `upstreamTimeouts` rising | Network or proxy trouble | `GET /health/proxies` - look for `failing` / `benched` |
 | `pacing.waiting` stays high | More uncached calls than the pace allows | Longer cache times, fewer distinct endpoints, or a smaller `REQUEST_MIN_INTERVAL_MS` if the site tolerates it |
@@ -260,13 +265,26 @@ What to do about common patterns:
 
 ## How 403 / 429 are handled
 
-Every upstream 403 or 429 closes the gate for **all** upstream calls: 5 s after the first, 15 s
-after the second, 60 s after the third in a row, then a 10-minute pause with a `CRITICAL` log from
-the fourth on. Calls arriving while the gate is closed wait if that fits in their 45 s budget;
-otherwise they get a cached copy (`X-Cache: STALE`, `Age` header, up to `PAUSE_STALE_MAX_MIN` old)
-or `503` with `Retry-After` when nothing is cached. `&fresh=1` never gets stale data. Five upstream
-200s in a row reset the count. No traffic goes to the site during a pause - not even session
-refreshes - unless you force one.
+Every upstream 403 or 429 closes the gate for **all** upstream calls: 1 minute after the first,
+3 minutes after the second in a row, then a 10-minute pause with a `CRITICAL` log from the third on
+(`BLOCK_BACKOFF_STEPS_MS`, `BLOCK_PAUSE_MS`). A `Retry-After` in the answer makes a wait longer when
+it asks for more (up to 30 min). A refusal of a call that was already on its way when the gate
+closed is the same refusal and never raises the count. A home page answering 403/429 during a
+session refresh counts as a refusal too, and the current session keeps serving.
+
+Calls arriving while the gate is closed wait if that fits in their 45 s budget; otherwise they get
+a cached copy (`X-Cache: STALE`, `Age` header, up to `PAUSE_STALE_MAX_MIN` old) or `503` with
+`Retry-After` when nothing is cached. `&fresh=1` never gets stale data. Five upstream 200s in a
+row reset the count. While the gate is closed nothing else goes to the site either - no session
+refreshes, no browser replacement - unless you force one. Each refusal is logged with what the site
+answered (`WARN [backoff] upstream answered 403 (/api/...: text/html, "<page title>")`), which tells
+a rate limit from a firewall rule or a Cloudflare page.
+
+Why these steps: narobet.bet refused this proxy in spells of a few minutes (10-11 Dec 2026). With
+the earlier 5 s and 15 s steps, the calls right after a refusal were refused too and ran the count
+up to the 10-minute pause, so a spell of a few minutes became a 10-15 minute outage for Nahubet;
+`/health` also said `degraded` during every short backoff, which Nahubet reported as down. Most of
+the traffic then was the session page's own polling, which parking (`TARGET_PARK_PATH`) removes.
 
 ## Testing
 

@@ -126,7 +126,7 @@ export class Telemetry {
                 this.lastWarnAt = now;
             }
             this.warning = true;
-        } else if (this.warning) {
+        } else if (this.warning && rate.calls >= this.minSamples) { // too few calls left in the window prove nothing
             this.warning = false;
             this.logger.info(`[telemetry] upstream 403/429 rate back to ${rate.ratePct}% over the last ${rate.windowMinutes} min`);
         }

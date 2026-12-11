@@ -6,7 +6,7 @@ import path from 'node:path';
 // Settings from the developer's shell or proxy.env must not leak into test instances. WARMUP_URL / API_ORIGIN
 // are earlier names: the proxy refuses to start while they're set.
 const SETTINGS = [
-    'PORT', 'HOST', 'PROXY_TOKEN', 'TARGET_ORIGIN', 'TARGET_HOME_PATH', 'TARGET_API_BASE', 'WARMUP_URL', 'API_ORIGIN',
+    'PORT', 'HOST', 'PROXY_TOKEN', 'TARGET_ORIGIN', 'TARGET_HOME_PATH', 'TARGET_PARK_PATH', 'TARGET_API_BASE', 'WARMUP_URL', 'API_ORIGIN',
     'CHROME_EXTRA_ARGS', 'TIMEOUT_MS', 'MAX_PAGES', 'MAX_QUEUE',
     'REQUEST_JITTER_MS', 'REQUEST_MIN_INTERVAL_MS', 'BREAKER_THRESHOLD', 'BREAKER_OPEN_MS', 'BLOCK_BACKOFF_STEPS_MS',
     'BLOCK_PAUSE_MS', 'BLOCK_RESET_AFTER_OK', 'PAUSE_STALE_MAX_MIN', 'BLOCK_WARN_PCT', 'BLOCK_WARN_WINDOW_MIN',

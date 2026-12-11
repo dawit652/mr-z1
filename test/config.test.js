@@ -12,7 +12,8 @@ test('defaults match the documented values', () => {
     assert.equal(c.PROXY_MODE, 'direct');
     assert.equal(c.PROXY_BENCH_MS, 10 * 60_000);
     assert.equal(c.PROXY_FAIL_THRESHOLD, 3);
-    assert.deepEqual(c.BLOCK_BACKOFF_STEPS_MS, [5_000, 15_000, 60_000]);
+    assert.deepEqual(c.BLOCK_BACKOFF_STEPS_MS, [60_000, 180_000]);
+    assert.equal(c.SESSION_MAX_AGE_MS, 6 * 3_600_000);
     assert.equal(c.BLOCK_PAUSE_MS, 10 * 60_000);
     assert.equal(c.BLOCK_RESET_AFTER_OK, 5);
     assert.equal(c.BLOCK_WARN_PCT, 5);
@@ -21,6 +22,8 @@ test('defaults match the documented values', () => {
     assert.equal(c.TARGET_ORIGIN, 'https://narobet.bet');
     assert.equal(c.TARGET_HOME_PATH, '/home');
     assert.equal(c.TARGET_HOME_URL, 'https://narobet.bet/home');
+    assert.equal(c.TARGET_PARK_PATH, '/robots.txt');
+    assert.equal(c.TARGET_PARK_URL, 'https://narobet.bet/robots.txt');
     assert.equal(c.TARGET_API_BASE, 'https://narobet.bet');
     assert.equal(c.CACHE_SPORTS_PREFIX, '');
     assert.equal(c.COOKIES_FILE, path.join(ROOT, '.proxy-state', 'cookies.json'));
@@ -66,10 +69,21 @@ test('target settings: the API base follows TARGET_ORIGIN; the home URL joins or
     assert.equal(c.TARGET_API_BASE, 'http://127.0.0.1:9911');
 });
 
+test('the park page follows TARGET_ORIGIN and can be switched off', () => {
+    const c = loadConfig({ TARGET_ORIGIN: 'http://127.0.0.1:9911', TARGET_PARK_PATH: '/static/ping.txt' });
+    assert.equal(c.TARGET_PARK_URL, 'http://127.0.0.1:9911/static/ping.txt');
+    for (const off of ['off', 'OFF', 'none', '0']) {
+        const o = loadConfig({ TARGET_PARK_PATH: off });
+        assert.equal(o.TARGET_PARK_URL, null, off);
+        assert.equal(o.TARGET_PARK_PATH, 'off', off);
+    }
+});
+
 test('target settings that would point somewhere unintended are rejected', () => {
     const bad = [
         { TARGET_ORIGIN: 'https://narobet.bet/home' }, { TARGET_ORIGIN: 'https://narobet.bet/?x=1' }, { TARGET_ORIGIN: 'not a url' },
         { TARGET_HOME_PATH: 'home' }, { TARGET_HOME_PATH: '//evil.example/x' }, { TARGET_HOME_PATH: '/\\evil.example' },
+        { TARGET_PARK_PATH: 'robots.txt' }, { TARGET_PARK_PATH: '//evil.example/robots.txt' },
         { TARGET_API_BASE: 'https://narobet.bet/api?x=1' }, { TARGET_API_BASE: 'ftp://narobet.bet' },
         { CACHE_SPORTS_PREFIX: 'api/sports' }, { CACHE_SPORTS_PREFIX: '/api/sports?locale=en' }, { CACHE_SPORTS_TTL_MS: '-1' },
     ];

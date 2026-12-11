@@ -10,7 +10,7 @@ import { config, ROOT } from './config/env.js';
 import { Pacer, PacingQueueFull } from './pacer.js';
 import { ProxyPool } from './proxy-pool.js';
 import { Telemetry } from './telemetry.js';
-import { BlockBackoff } from './session.js';
+import { BlockBackoff, parseRetryAfter } from './session.js';
 import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js';
 import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 
@@ -21,7 +21,7 @@ const execFileAsync = promisify(execFile);
 // ---------------------------------------------------------------------------
 
 const {
-    PORT, HOST, PROXY_TOKEN, TARGET_ORIGIN, TARGET_HOME_URL, TARGET_API_BASE, CHROME_PATH, CHROME_EXTRA_ARGS, REQUEST_TIMEOUT_MS,
+    PORT, HOST, PROXY_TOKEN, TARGET_ORIGIN, TARGET_HOME_URL, TARGET_PARK_URL, TARGET_API_BASE, CHROME_PATH, CHROME_EXTRA_ARGS, REQUEST_TIMEOUT_MS,
     MAX_CONCURRENT_PAGES, MAX_QUEUE, BREAKER_THRESHOLD, BREAKER_OPEN_MS, PROXY_MODE,
     SESSION_MAX_AGE_MS, BROWSER_MAX_AGE_MS, WATCHDOG_INTERVAL_MS, PROBE_TIMEOUT_MS,
     CACHE_MAX_BYTES, CACHE_TTL_SCALE, PAUSE_STALE_MAX_MS,
@@ -191,7 +191,7 @@ function routeFor(entry) {
             context: null,           // its browser context (proxy routes; direct uses the default context)
             contextBrowser: null,
             restoredContext: null,   // the context saved cookies were last put into
-            session: null,           // { id, route, page, browser, createdAt, lastVerifiedAt, challengeSolved, inflight, dead, retired }
+            session: null,           // { id, route, page, browser, createdAt, lastVerifiedAt, challengeSolved, parked, inflight, dead, retired }
             refreshing: null,
             wantNewBrowser: false,
             refreshes: 0,
@@ -274,24 +274,30 @@ async function launchBrowser() {
     return browser;
 }
 
+const closing = new WeakSet(); // browsers this process closes itself: their disconnect is expected
+
 function onBrowserGone(browser) {
     pool.browsers.delete(browser);
-    if (browser !== pool.browser || pool.shuttingDown) return; // retired browsers are expected to go
-    logError('[browser] disconnected (crash?) - replacing it');
-    pool.browser = null;
+    if (closing.has(browser) || pool.shuttingDown) return;
+    const current = browser === pool.browser;
+    const serving = [...routes.values()].filter((route) => route.session?.browser === browser);
+    if (!current && !serving.length) return; // a replaced browser nothing used any more
+    logError(`[browser] disconnected (crash?) - ${current ? 'replacing it' : `a replaced browser that still served ${serving.map((r) => r.label).join(', ')}`}`);
+    if (current) pool.browser = null;
     for (const route of routes.values()) {
         if (route.contextBrowser === browser) {
             route.context = null;
             route.contextBrowser = null;
         }
-        if (route.session?.browser === browser) {
-            route.session.dead = true;
-            refreshRoute(route, 'browser disconnected', { newBrowser: true }).catch(() => {});
-        }
+    }
+    for (const route of serving) {
+        route.session.dead = true;
+        refreshRoute(route, 'browser disconnected', { newBrowser: current }).catch(() => {});
     }
 }
 
 async function closeBrowser(browser) {
+    closing.add(browser);
     const pid = browser.process()?.pid;
     try {
         await withTimeout(browser.close(), 10_000, 'browser.close() timed out');
@@ -301,9 +307,20 @@ async function closeBrowser(browser) {
     pool.browsers.delete(browser);
 }
 
+/**
+ * Closes a replaced browser once nothing needs it. Requests still running on it get until their deadline, and a
+ * session that has not moved to the new browser yet (its warmup there failed) keeps it open: that session is still
+ * serving, and closing its browser would turn a failed planned refresh into an outage.
+ */
 function retireBrowser(browser) {
-    // Requests still running on the old browser get until their deadline to finish.
-    setTimeout(() => closeBrowser(browser), REQUEST_TIMEOUT_MS + 5_000);
+    const notBefore = Date.now() + REQUEST_TIMEOUT_MS + 5_000;
+    const timer = setInterval(() => {
+        if (!browser.connected) return clearInterval(timer);
+        if (Date.now() < notBefore || [...routes.values()].some((r) => r.session?.browser === browser && !r.session.dead)) return;
+        clearInterval(timer);
+        closeBrowser(browser);
+    }, 5_000);
+    timer.unref();
 }
 
 /**
@@ -450,9 +467,10 @@ function warnIfApiBaseUnseen() {
 }
 
 // ---------------------------------------------------------------------------
-// Sessions: one long-lived page on TARGET_HOME_URL per route. API calls run inside it, so they carry the
-// site's origin, cookies and request style. Rebuilt blue/green - the old page keeps serving until the
-// new one is ready - when it breaks, when Cloudflare challenges again, and on a schedule.
+// Sessions: one long-lived page per route, warmed up on TARGET_HOME_URL, then parked on a plain file of the
+// same origin (TARGET_PARK_URL) so the site's own scripts stop. API calls run inside it, so they carry the
+// site's origin and cookies. Rebuilt blue/green - the old page keeps serving until the new one is ready -
+// when it breaks, when Cloudflare challenges again, and on a schedule.
 // ---------------------------------------------------------------------------
 
 const isChallengeTitle = (title) => /just a moment|attention required|checking your browser/i.test(title || '');
@@ -470,6 +488,40 @@ async function waitForChallengeToClear(page, timeoutMs) {
 }
 
 let sessionSeq = 0;
+let parkingOff = null; // why session pages stay on the home page for the rest of this run, or null
+
+/**
+ * Moves a warm session page off the site's front-end - narobet.bet's home page polls its live API every 5 s, about
+ * 720 calls an hour that count against the site's limits, while the proxy needs none of them - onto a plain file of
+ * the same origin (TARGET_PARK_URL). API calls still run from the site's origin with its cookies. When that address
+ * is not a plain file the page goes back to the home page, for good this run; after a refusal or a network error,
+ * only for this session.
+ */
+async function parkSession(session) {
+    const { page } = session;
+    let res;
+    try {
+        res = await page.goto(TARGET_PARK_URL, { waitUntil: 'domcontentloaded', timeout: PROBE_TIMEOUT_MS });
+    } catch (err) {
+        logWarn(`[session] #${session.id} not parked (${err.message}) - it stays on the home page`);
+        await page.goto(TARGET_HOME_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
+        return;
+    }
+    const status = res?.status() ?? 0;
+    const type = (res?.headers()['content-type'] || '').split(';')[0];
+    if (status >= 200 && status < 300 && !/html/i.test(type)) {
+        session.parked = true;
+        return;
+    }
+    const what = `${TARGET_PARK_URL} answered HTTP ${status || '-'} ${type || '(no content-type)'}`;
+    if (status === 403 || status === 429 || status >= 500) {
+        logWarn(`[session] #${session.id} not parked: ${what} - it stays on the home page`);
+    } else {
+        parkingOff = `${what}, not a plain file`;
+        logWarn(`[session] session pages stay on ${TARGET_HOME_URL}: ${parkingOff} - set TARGET_PARK_PATH to a plain file of the site, or off`);
+    }
+    await page.goto(TARGET_HOME_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
+}
 
 async function createSession(route, browser) {
     const context = await contextFor(route, browser);
@@ -491,7 +543,7 @@ async function createSession(route, browser) {
     const page = await context.newPage();
     const session = {
         id: ++sessionSeq, route, page, browser, createdAt: Date.now(), lastVerifiedAt: 0, challengeSolved: false,
-        inflight: 0, dead: false, retired: false,
+        parked: false, inflight: 0, dead: false, retired: false,
     };
     try {
         if (route.proxy?.username) await page.authenticate({ username: route.proxy.username, password: route.proxy.password });
@@ -499,18 +551,35 @@ async function createSession(route, browser) {
         watchApiTraffic(page);
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
         page.on('close', () => markSessionBroken(session, 'page closed'));
-        const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'networkidle2', timeout: REQUEST_TIMEOUT_MS });
-        if (res && res.status() >= 500) throw new Error(`warmup page answered HTTP ${res.status()}`);
-        session.challengeSolved = isChallengeTitle(await page.title().catch(() => ''));
+        const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
+        const status = res?.status() ?? 0;
+        if (status >= 500) throw new Error(`warmup page answered HTTP ${status}`);
+        const title = await page.title().catch(() => '');
+        session.challengeSolved = isChallengeTitle(title);
+        if ((status === 403 || status === 429) && !session.challengeSolved) {
+            // The site refuses this client right now (in such spells it refused the API calls too): back off as for an API
+            // refusal, and keep the session that still works. With none left, this page is tried anyway - calls decide.
+            backoff.record(status, {
+                retryAfterMs: parseRetryAfter(res.headers()['retry-after']),
+                detail: `warmup ${new URL(TARGET_HOME_URL).pathname}: ${title ? `"${title.replace(/\s+/g, ' ').trim().slice(0, 100)}"` : 'no title'}`,
+            });
+            if (hasLiveSession(route)) {
+                throw Object.assign(new Error(`warmup page answered HTTP ${status} - the current session keeps serving`), { refused: true });
+            }
+        }
         if (!(await waitForChallengeToClear(page, 30_000))) throw new Error('challenge page still showing after 30s');
+        // The site's own first calls set its cookies (e.g. a device id): let them finish. A page that never goes quiet
+        // is no reason to fail - it loaded and shows no challenge, which is what a session needs.
+        await page.waitForNetworkIdle({ idleTime: 500, timeout: 15_000 }).catch(() => {});
         session.lastVerifiedAt = Date.now();
         pool.everWarm = true;
         await snapshotCookies(route, { browser, force: true });
         cookieStore.save();
         warnIfApiBaseUnseen();
-        log(`[session] #${session.id} ready${route.proxy ? ` via ${route.label}` : ''} (status ${res?.status()}, `
+        if (TARGET_PARK_URL && !parkingOff && status < 400) await parkSession(session);
+        log(`[session] #${session.id} ready${route.proxy ? ` via ${route.label}` : ''} (status ${status || '-'}, `
             + `${session.challengeSolved ? 'challenge solved' : 'no challenge shown'}, ${route.cookies.length} cookies, `
-            + `${pool.observed.size} API calls observed)`);
+            + `${pool.observed.size} API calls observed${session.parked ? `, parked on ${new URL(TARGET_PARK_URL).pathname}` : ''})`);
         return session;
     } catch (err) {
         session.retired = true; // closing it below is not a breakage
@@ -556,7 +625,8 @@ async function retireRoute(route, reason) {
 /**
  * Builds a new session for `route` (in a new browser if asked or needed) and swaps it in. One at a
  * time per route; concurrent callers share it. After a failure it backs off (2s, doubling to 2 min).
- * Automatic refreshes are held back during a 403/429 pause; `manual` (operator) ones are not.
+ * Automatic refreshes wait while the 403/429 gate is closed (a warmup is ~50 requests to a site that is
+ * refusing us, and the current page keeps serving meanwhile); `manual` (operator) ones do not.
  */
 function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}) {
     if (pool.shuttingDown) return Promise.reject(new HttpError(503, 'shutting down'));
@@ -567,7 +637,7 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
     }
     if (!manual) {
         const gate = backoff.check();
-        if (gate.paused) return Promise.reject(new UpstreamPausedError(gate)); // no traffic to the site during a pause
+        if (!gate.open) return Promise.reject(new UpstreamPausedError(gate)); // no traffic to the site while it refuses us
         const waitMs = route.nextRefreshAt - Date.now();
         if (waitMs > 0) {
             return Promise.reject(Object.assign(new HttpError(503,
@@ -595,13 +665,19 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
             if (old && old !== session) retireSession(old);
             return session;
         } catch (err) {
-            route.refreshFailures++;
-            const backoffMs = Math.min(2_000 * 2 ** (route.refreshFailures - 1), 120_000);
-            route.nextRefreshAt = Date.now() + backoffMs;
             route.lastRefresh = { at: Date.now(), reason, ok: false, error: err.message };
-            logError(`[session] ${route.label}: refresh failed: ${err.message} `
-                + `(${route.refreshFailures} in a row; next try in ${backoffMs / 1000}s)`);
-            if (PROXY_FAULT.test(err.message)) reportProxy(route, false, `warmup: ${err.message}`);
+            if (err.refused) {
+                // The site refused the page: the 403/429 gate it closed decides when to try again, and neither Chrome nor
+                // the route is at fault - no failure count, so no browser replacement over it.
+                logWarn(`[session] ${route.label}: refresh refused: ${err.message}`);
+            } else {
+                route.refreshFailures++;
+                const backoffMs = Math.min(2_000 * 2 ** (route.refreshFailures - 1), 120_000);
+                route.nextRefreshAt = Date.now() + backoffMs;
+                logError(`[session] ${route.label}: refresh failed: ${err.message} `
+                    + `(${route.refreshFailures} in a row; next try in ${backoffMs / 1000}s)`);
+                if (PROXY_FAULT.test(err.message)) reportProxy(route, false, `warmup: ${err.message}`);
+            }
             if (route.proxy) err.routeFailure = true;
             throw err;
         } finally {
@@ -680,7 +756,8 @@ async function checkRoute(route) {
 }
 
 async function watchdogTick() {
-    if (backoff.check().paused) return; // no traffic to the site during a pause; checks resume after it
+    // Nothing planned while the site refuses calls (the current page keeps serving); checks resume when the gate opens.
+    if (!backoff.check().open) return;
     if (pool.browser?.connected) {
         try {
             await withTimeout(pool.browser.version(), PROBE_TIMEOUT_MS, 'browser not responding');
@@ -716,6 +793,25 @@ function startWatchdog() {
 
 const looksLikeChallenge = (r) => r.status === 403 && r.contentType.includes('text/html')
     && /just a moment|cf-chl|challenge-platform/i.test(r.text);
+
+/** One short line on what a 403/429 said - its page title or message - for the log and /health: who refused us and why. */
+function describeRefusal(r) {
+    const text = String(r.text ?? '');
+    const said = (/<title[^>]*>([^<]*)<\/title>/i.exec(text)?.[1] ?? text).replace(/\s+/g, ' ').trim().slice(0, 100)
+        .replace(/[^\x20-\x7e]/g, '?');
+    return [
+        (r.contentType || '').split(';')[0] || 'no content-type',
+        r.retryAfter && `Retry-After ${r.retryAfter}`,
+        r.mitigated && `cf-mitigated ${r.mitigated}`,
+        said && `"${said}"`,
+    ].filter(Boolean).join(', ');
+}
+
+/** Feeds an upstream answer to the 403/429 backoff, with what a refusal said and how long it asks us to wait. */
+function recordAnswer(r, url) {
+    if (r.status !== 403 && r.status !== 429) return backoff.record(r.status);
+    return backoff.record(r.status, { retryAfterMs: parseRetryAfter(r.retryAfter), detail: `${url.pathname}: ${describeRefusal(r)}` });
+}
 
 // Errors meaning the session page reloaded, crashed or was replaced under an in-flight call.
 const PAGE_GONE = /execution context was destroyed|target closed|session closed|connection closed|detached|crashed/i;
@@ -779,16 +875,24 @@ function breakerProbeAborted() {
     if (breaker.state === 'half-open') breaker.probeStartedAt = 0; // never reached upstream: let another call probe
 }
 
-/** fetch() run inside the session page, like the site's own front-end calls. */
-function fetchInPage(page, url, timeoutMs, first, tryOther) {
-    return page.evaluate(async (url, timeoutMs, first, tryOther) => {
+/**
+ * fetch() run inside the session page, like the site's own front-end calls. From a parked page the Referer is the
+ * site's origin alone (not the plain file the page waits on).
+ */
+function fetchInPage(page, url, timeoutMs, first, tryOther, parked) {
+    return page.evaluate(async (url, timeoutMs, first, tryOther, parked) => {
         const call = async (credentials) => {
             const r = await fetch(url, {
                 credentials,
                 headers: { Accept: 'application/json, text/plain, */*' },
+                ...(parked ? { referrerPolicy: 'origin' } : {}),
                 signal: AbortSignal.timeout(timeoutMs),
             });
-            return { status: r.status, contentType: r.headers.get('content-type') || '', text: await r.text(), credentials };
+            const header = (name) => r.headers.get(name) || '';
+            return {
+                status: r.status, contentType: header('content-type'), retryAfter: header('retry-after'), mitigated: header('cf-mitigated'),
+                text: await r.text(), credentials,
+            };
         };
         try {
             return await call(first);
@@ -801,14 +905,14 @@ function fetchInPage(page, url, timeoutMs, first, tryOther) {
                 return e2.name === 'TimeoutError' ? { timeout: true } : { error: `${e2.name}: ${e2.message}` };
             }
         }
-    }, url, timeoutMs, first, tryOther);
+    }, url, timeoutMs, first, tryOther, parked);
 }
 
 async function fetchInSession(session, url, budgetMs, credentials) {
     session.inflight++;
     try {
         return await withTimeout(
-            fetchInPage(session.page, url.href, budgetMs, credentials, !credentialsConfirmed),
+            fetchInPage(session.page, url.href, budgetMs, credentials, !credentialsConfirmed, session.parked),
             budgetMs * 2 + 3_000, // the in-page fetch aborts itself; no answer by then means the page is hung
             'session page unresponsive',
         );
@@ -871,8 +975,12 @@ function otherRoute(current) {
     }
 }
 
-/** One upstream call on `route`: block gate -> session -> pacing -> fetch() in the session page. */
-async function attempt(route, url, left, credentials, endpointKey, track) {
+/**
+ * One upstream call on `route`: block gate -> session -> pacing -> fetch() in the session page. A challenge page is
+ * answered by rebuilding the session (runUpstream), so it is not counted as a refusal - unless it comes back right
+ * after that rebuild (`afterChallenge`).
+ */
+async function attempt(route, url, left, credentials, endpointKey, track, { afterChallenge = false } = {}) {
     await passBlockGate(left);
     const pace = async () => {
         try {
@@ -898,7 +1006,7 @@ async function attempt(route, url, left, credentials, endpointKey, track) {
     const ms = Math.round(performance.now() - t0);
     telemetry.upstream(endpointKey, { status: r.status, error: r.error, timeout: r.timeout, ms });
     if (Number.isFinite(r.status)) {
-        backoff.record(r.status);
+        if (afterChallenge || !looksLikeChallenge(r)) recordAnswer(r, url);
         if (r.status >= 200 && r.status < 300) session.lastVerifiedAt = Date.now();
     }
     reportProxy(route, !(r.error || r.timeout), r.error || 'timed out');
@@ -919,30 +1027,31 @@ async function runUpstream(url, deadline, endpointKey) {
         try {
             if (left() < 1000) return { timeout: true }; // queued until (almost) the deadline: don't start a call that can't finish
             let { route, via } = chooseRoute();
-            const call = async (credentials, preferAnotherRoute = false) => {
+            const call = async (credentials, preferAnotherRoute = false, afterChallenge = false) => {
                 const switched = preferAnotherRoute ? otherRoute(route) : null;
                 if (switched) ({ route, via } = switched);
                 Object.assign(track, { route, via });
                 try {
-                    return await attempt(route, url, left, credentials, endpointKey, track);
+                    return await attempt(route, url, left, credentials, endpointKey, track, { afterChallenge });
                 } catch (err) {
                     const next = err.routeFailure ? otherRoute(route) : null; // this proxy's session can't be built right now
                     if (!next) throw err;
                     ({ route, via } = next);
                     Object.assign(track, { route, via });
-                    return attempt(route, url, left, credentials, endpointKey, track);
+                    return attempt(route, url, left, credentials, endpointKey, track, { afterChallenge });
                 }
             };
             let r = await call(preferredCredentials);
-            if (!r.timeout && !r.error && looksLikeChallenge(r)) {
+            const challenged = !r.timeout && !r.error && looksLikeChallenge(r);
+            if (challenged) {
                 log(`[api] challenge on API call via ${route.label} - rebuilding its session`);
                 await refreshRoute(route, 'challenge on API call').catch(() => {});
-                r = await call('include'); // challenge => the API wants the clearance cookie
+                r = await call('include', false, true); // challenge => the API wants the clearance cookie; a second one is a refusal
             }
             if ((r.error || TRANSIENT_STATUS.has(r.status)) && left() > 3000) {
                 log(`[api] ${url.pathname}: transient failure via ${route.label} (${r.error || `HTTP ${r.status}`}) - retrying once`);
                 await sleep(400 + Math.random() * 400);
-                r = await call(preferredCredentials, Boolean(r.error)); // a connection error: retry on another proxy if there is one
+                r = await call(preferredCredentials, Boolean(r.error), challenged); // a connection error: retry on another proxy if there is one
             }
             return r;
         } finally {
@@ -1205,9 +1314,15 @@ function sendEntry(res, entry, state) {
     res.type('application/json').send(entry.body); // answers 304 itself when If-None-Match matches the ETag
 }
 
+/**
+ * `degraded` only for trouble that lasts: the 10-minute pause after refusals in a row, the circuit opening again,
+ * proxies all benched. A single refusal (the gate closed for a minute or three) or a first circuit opening is over
+ * by the caller's next read and answered from cache meanwhile - reported as degraded, it raised outage alerts for
+ * minutes in which nothing was missing.
+ */
 function overallStatus() {
     if (!hasLiveSession(primaryRoute())) return [...routes.values()].some((r) => r.refreshing) ? 'warming' : 'down';
-    const degraded = breaker.state !== 'closed' || !backoff.check().open || proxyPool.snapshot().fallbackToDirect;
+    const degraded = backoff.check().paused || (breaker.state === 'open' && breaker.opens > 1) || proxyPool.snapshot().fallbackToDirect;
     return degraded ? 'degraded' : 'ready';
 }
 
@@ -1225,6 +1340,7 @@ function sessionView(route) {
         cfClearanceExpired: clearance.expired,
         lastVerifiedAt: iso(session?.lastVerifiedAt),
         sessionAgeSec: session ? Math.round((now - session.createdAt) / 1000) : null,
+        parked: session ? session.parked : null,
         challengeSolvedAtWarmup: session ? session.challengeSolved : null,
         cookiesRestoredFromDisk: route.restoredFromDisk,
         refreshing: Boolean(route.refreshing),
@@ -1258,7 +1374,7 @@ app.get('/health', (req, res) => {
     const proxies = proxyPool.snapshot();
     res.json({
         status: overallStatus(),
-        target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, apiBase: TARGET_API_BASE },
+        target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, parkUrl: parkingOff ? null : TARGET_PARK_URL, apiBase: TARGET_API_BASE },
         browser: {
             connected: Boolean(pool.browser?.connected),
             pid: pool.browser?.process()?.pid ?? null,
@@ -1273,6 +1389,8 @@ app.get('/health', (req, res) => {
             id: s?.id ?? null,
             warmedAt: s ? iso(s.createdAt) : null,
             ageSec: s ? Math.round((now - s.createdAt) / 1000) : null,
+            parked: s ? s.parked : null,
+            parkingOff,
             lastVerifiedAt: iso(s?.lastVerifiedAt),
             warmupError: primary.lastRefresh?.ok === false ? primary.lastRefresh.error : null,
             refreshing: Boolean(primary.refreshing),
@@ -1537,7 +1655,8 @@ server = app.listen(PORT, HOST, async (err) => {
         return shutdown('listen-error', 1);
     }
     log(`PROXY READY on http://${HOST}:${PORT}${SUPERVISED ? ' (supervised by start.js)' : ''}`);
-    log(`[target] sessions load ${TARGET_HOME_URL}; /api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
+    log(`[target] sessions load ${TARGET_HOME_URL}${TARGET_PARK_URL ? `, then wait on ${TARGET_PARK_URL} (the site's own scripts stop)` : ''}; `
+        + `/api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
     log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);

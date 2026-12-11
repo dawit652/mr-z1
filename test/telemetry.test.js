@@ -86,6 +86,22 @@ test('the window slides: old blocks age out and recovery is logged', () => {
     assert.match(logs.info[0], /back to 0%/);
 });
 
+test('a window with too few calls neither clears the warning nor logs a recovery', () => {
+    const { telemetry, logs, advance } = setup({ minSamples: 10, windowMs: 5 * 60_000 });
+    for (let i = 0; i < 9; i++) telemetry.upstream('/a/', { status: 200 });
+    telemetry.upstream('/a/', { status: 403 });
+    telemetry.upstream('/a/', { status: 403 });
+    assert.equal(logs.warn.length, 1);
+    advance(5 * 60_000 + 1);
+    for (let i = 0; i < 3; i++) telemetry.upstream('/a/', { status: 200 }); // 3 calls say nothing either way
+    assert.equal(logs.info.length, 0);
+    assert.equal(telemetry.warning, true);
+    for (let i = 0; i < 7; i++) telemetry.upstream('/a/', { status: 200 });
+    assert.equal(logs.info.length, 1);
+    assert.match(logs.info[0], /back to 0%/);
+    assert.equal(logs.warn.length, 1);
+});
+
 test('errors and timeouts are not counted in the 403/429 rate', () => {
     const { telemetry } = setup();
     telemetry.upstream('/a/', { error: 'x' });
