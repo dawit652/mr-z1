@@ -4,11 +4,26 @@
 import '../load-env.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { wildcardMatch } from '../target.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const CONFIG_ERROR_EXIT = 78;
 export const PROXY_MODES = ['direct', 'pool', 'round-robin', 'random'];
 const LOOPBACK_HOSTS = ['127.0.0.1', '::1', 'localhost'];
+
+// Never needed by a session page, which only holds the site's origin and cookies for API calls: images, fonts, media
+// and trackers. Blocked for the page's whole life.
+export const DEFAULT_SESSION_BLOCK_URLS = [
+    '*/_next/image*', '*.png*', '*.jpg*', '*.jpeg*', '*.gif*', '*.webp*', '*.avif*', '*.svg*',
+    '*.woff*', '*.ttf*', '*.otf*', '*.eot*', '*.mp3*', '*.mp4*', '*.webm*', '*.m3u8*',
+    '*google-analytics.com*', '*googletagmanager.com*', '*cloudflareinsights.com*', '*/cdn-cgi/rum*',
+];
+// Blocked only while the page loads, until it is parked: the front-end's page prefetches (Next.js ?_rsc=) and
+// narobet.bet's data calls for what the home page shows. The calls that set the session's cookies (/api/device,
+// /api/auth/session) still go out. Lifted before the session serves a call, so /api/fetch can ask for any of them.
+export const DEFAULT_WARMUP_BLOCK_URLS = [
+    '*_rsc=*', '*/api/sports/*', '*/api/tournament/*', '*/api/bonus/*', '*/api/games/*', '*/api/predictor*',
+];
 
 export class ConfigError extends Error {
     constructor(message) {
@@ -77,6 +92,20 @@ export function loadConfig(env = process.env) {
         return url;
     };
     const file = (name, fallback) => path.resolve(ROOT, raw(name) ?? fallback);
+    // Comma-separated items, or off/none for an empty list. `check` returns why one item is invalid, or null.
+    const items = (name, fallback, check) => {
+        const value = raw(name);
+        if (value === undefined) return fallback;
+        if (/^(off|none)$/i.test(value)) return [];
+        const list = value.split(',').map((s) => s.trim()).filter(Boolean);
+        for (const item of list) {
+            const why = check(item);
+            if (why) throw new ConfigError(`${name}: "${item}" is invalid - ${why} (comma-separated, or off)`);
+        }
+        return list;
+    };
+    const urlPattern = (item) => (/\s/.test(item) ? 'no spaces inside a pattern'
+        : !/[^*]/.test(item) ? 'it would block everything' : null);
 
     const HOST = raw('HOST') ?? '127.0.0.1';
     const PROXY_TOKEN = raw('PROXY_TOKEN') ?? '';
@@ -119,6 +148,23 @@ export function loadConfig(env = process.env) {
         throw new ConfigError(`TARGET_API_BASE=${raw('TARGET_API_BASE')} is invalid: expected scheme, host and optionally a path `
             + '(e.g. https://narobet.bet/api), without a ?query, #fragment or credentials');
     }
+    const UPSTREAM_MAX_CALLS = number('UPSTREAM_MAX_CALLS', 25, { min: 0, integer: true });
+    const UPSTREAM_RESERVED_CALLS = number('UPSTREAM_RESERVED_CALLS', Math.min(3, Math.floor(UPSTREAM_MAX_CALLS / 5)), { min: 0, integer: true });
+    if (UPSTREAM_MAX_CALLS > 0 && UPSTREAM_RESERVED_CALLS >= UPSTREAM_MAX_CALLS) {
+        throw new ConfigError(`UPSTREAM_RESERVED_CALLS=${UPSTREAM_RESERVED_CALLS} is invalid: it must be below UPSTREAM_MAX_CALLS=${UPSTREAM_MAX_CALLS}`);
+    }
+    // Requests the site must never see from a session page, and requests it only skips while loading (see
+    // proxy.env.example): a page that is blocked here would break the session, so the session's own pages never are.
+    const unblockable = [homeUrl.href, parkUrl?.href].filter(Boolean);
+    const blockList = (name, fallback) => {
+        const list = items(name, fallback, urlPattern);
+        const kept = list.filter((p) => !unblockable.some((url) => wildcardMatch(p, url)));
+        if (kept.length < list.length) {
+            warnings.push(`${name}: ${list.filter((p) => !kept.includes(p)).join(', ')} would block the session's own page `
+                + `(${unblockable.join(' or ')}) - left out`);
+        }
+        return kept;
+    };
     const CACHE_SPORTS_PREFIX = raw('CACHE_SPORTS_PREFIX') ?? '';
     if (CACHE_SPORTS_PREFIX && !/^\/[^\s?#]*$/.test(CACHE_SPORTS_PREFIX)) {
         throw new ConfigError(`CACHE_SPORTS_PREFIX=${CACHE_SPORTS_PREFIX} is invalid: expected the start of an endpoint path, `
@@ -149,8 +195,17 @@ export function loadConfig(env = process.env) {
         REQUEST_MIN_INTERVAL_MS: number('REQUEST_MIN_INTERVAL_MS', 800, { min: 0 }),
         // At most UPSTREAM_MAX_CALLS API calls to the site in any UPSTREAM_WINDOW_MIN minutes (0 = no cap). narobet.bet banned
         // the server for 15-25 min after ~40 calls every 5 min (11 Dec 2026), even with the calls well spaced.
-        UPSTREAM_MAX_CALLS: number('UPSTREAM_MAX_CALLS', 25, { min: 0, integer: true }),
+        UPSTREAM_MAX_CALLS,
         UPSTREAM_WINDOW_MS: number('UPSTREAM_WINDOW_MIN', 5, { min: 0, above: true }) * 60_000,
+        // Calls whose endpoint (path and query) starts with one of these go first in the budget's queue and may use the
+        // UPSTREAM_RESERVED_CALLS slots the others never get: one day's list prices hundreds of matches, a detail one.
+        UPSTREAM_RESERVED_CALLS,
+        UPSTREAM_PRIORITY_ENDPOINTS: items('UPSTREAM_PRIORITY_ENDPOINTS', ['/api/sports/fixtures?'],
+            (item) => (item.startsWith('/') ? null : 'an endpoint starts with "/"')),
+        // Blocked in session pages (Chrome's own request blocking: they never reach the site). One warmup of narobet.bet's
+        // home page was ~100 requests in 16 s, most of them images, page prefetches and the page's own data calls.
+        SESSION_BLOCK_URLS: blockList('SESSION_BLOCK_URLS', DEFAULT_SESSION_BLOCK_URLS),
+        WARMUP_BLOCK_URLS: blockList('WARMUP_BLOCK_URLS', DEFAULT_WARMUP_BLOCK_URLS),
         // Circuit breaker (network errors, timeouts, 5xx/non-JSON answers)
         BREAKER_THRESHOLD: number('BREAKER_THRESHOLD', 5, { min: 1, integer: true }),
         BREAKER_OPEN_MS: number('BREAKER_OPEN_MS', 30_000, { min: 1 }),

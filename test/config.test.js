@@ -112,6 +112,39 @@ test('the old UPSTREAM_RPS setting produces a warning, not an error', () => {
     assert.equal(loadConfig({ UPSTREAM_RPS: '5' }).warnings.length, 1);
 });
 
+test('call budget: lists first, a few slots of their own; the reserve follows a lowered cap', () => {
+    const c = loadConfig({});
+    assert.equal(c.UPSTREAM_RESERVED_CALLS, 3);
+    assert.deepEqual(c.UPSTREAM_PRIORITY_ENDPOINTS, ['/api/sports/fixtures?']);
+    assert.equal(loadConfig({ UPSTREAM_MAX_CALLS: '10' }).UPSTREAM_RESERVED_CALLS, 2);
+    assert.equal(loadConfig({ UPSTREAM_MAX_CALLS: '3' }).UPSTREAM_RESERVED_CALLS, 0);
+    assert.equal(loadConfig({ UPSTREAM_MAX_CALLS: '0', UPSTREAM_RESERVED_CALLS: '9' }).UPSTREAM_RESERVED_CALLS, 9); // no cap: unused
+    const custom = loadConfig({ UPSTREAM_RESERVED_CALLS: '0', UPSTREAM_PRIORITY_ENDPOINTS: ' /a? , /b/c ' });
+    assert.equal(custom.UPSTREAM_RESERVED_CALLS, 0);
+    assert.deepEqual(custom.UPSTREAM_PRIORITY_ENDPOINTS, ['/a?', '/b/c']);
+    assert.deepEqual(loadConfig({ UPSTREAM_PRIORITY_ENDPOINTS: 'off' }).UPSTREAM_PRIORITY_ENDPOINTS, []);
+    for (const env of [{ UPSTREAM_RESERVED_CALLS: '25' }, { UPSTREAM_RESERVED_CALLS: '-1' }, { UPSTREAM_PRIORITY_ENDPOINTS: 'api/x' }]) {
+        const name = Object.keys(env)[0];
+        assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
+    }
+});
+
+test('request blocking: defaults, off, and never the session\'s own home or park page', () => {
+    const c = loadConfig({});
+    assert.ok(c.SESSION_BLOCK_URLS.includes('*.png*') && c.SESSION_BLOCK_URLS.includes('*/_next/image*'));
+    assert.ok(c.WARMUP_BLOCK_URLS.includes('*_rsc=*') && c.WARMUP_BLOCK_URLS.includes('*/api/sports/*'));
+    assert.equal(c.WARMUP_BLOCK_URLS.some((p) => /device|auth/.test(p)), false, 'the calls that set the session cookies go out');
+    assert.deepEqual(loadConfig({ SESSION_BLOCK_URLS: 'off', WARMUP_BLOCK_URLS: 'none' }).SESSION_BLOCK_URLS, []);
+    const parkedOnImage = loadConfig({ TARGET_PARK_PATH: '/pixel.png', WARMUP_BLOCK_URLS: '*/x/*,*/home*' });
+    assert.equal(parkedOnImage.SESSION_BLOCK_URLS.includes('*.png*'), false);
+    assert.deepEqual(parkedOnImage.WARMUP_BLOCK_URLS, ['*/x/*']);
+    assert.equal(parkedOnImage.warnings.length, 2);
+    for (const env of [{ SESSION_BLOCK_URLS: '*' }, { WARMUP_BLOCK_URLS: '*.png, ** ' }, { SESSION_BLOCK_URLS: '*a b*' }]) {
+        const name = Object.keys(env)[0];
+        assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
+    }
+});
+
 test('CHROME_EXTRA_ARGS splits before each --, keeping values with spaces', () => {
     const c = loadConfig({ CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP a.test 127.0.0.1,MAP b.test 127.0.0.1 --lang=en' });
     assert.deepEqual(c.CHROME_EXTRA_ARGS, ['--host-resolver-rules=MAP a.test 127.0.0.1,MAP b.test 127.0.0.1', '--lang=en']);

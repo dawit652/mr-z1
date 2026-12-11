@@ -7,12 +7,12 @@ import { promisify } from 'node:util';
 import express from 'express';
 import puppeteer from 'puppeteer';
 import { config, ROOT } from './config/env.js';
-import { CallBudget, Pacer, PacingQueueFull } from './pacer.js';
+import { BudgetExceeded, CallBudget, Pacer, PacingQueueFull } from './pacer.js';
 import { ProxyPool } from './proxy-pool.js';
 import { Telemetry } from './telemetry.js';
 import { BlockBackoff, parseRetryAfter } from './session.js';
 import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js';
-import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
+import { cookieForHosts, endpointClass, endpointPathUnder, targetHosts } from './target.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -24,7 +24,7 @@ const {
     PORT, HOST, PROXY_TOKEN, TARGET_ORIGIN, TARGET_HOME_URL, TARGET_PARK_URL, TARGET_API_BASE, CHROME_PATH, CHROME_EXTRA_ARGS, REQUEST_TIMEOUT_MS,
     MAX_CONCURRENT_PAGES, MAX_QUEUE, BREAKER_THRESHOLD, BREAKER_OPEN_MS, PROXY_MODE,
     SESSION_MAX_AGE_MS, BROWSER_MAX_AGE_MS, WATCHDOG_INTERVAL_MS, PROBE_TIMEOUT_MS,
-    CACHE_MAX_BYTES, CACHE_TTL_SCALE, PAUSE_STALE_MAX_MS,
+    CACHE_MAX_BYTES, CACHE_TTL_SCALE, PAUSE_STALE_MAX_MS, SESSION_BLOCK_URLS, WARMUP_BLOCK_URLS,
 } = config;
 // /api/fetch?endpoint=/path calls TARGET_API_BASE + /path, and never anything outside it.
 const underApiBase = (url) => endpointPathUnder(url, TARGET_API_BASE) !== null;
@@ -102,7 +102,7 @@ function killProcessTree(pid) {
 // ---------------------------------------------------------------------------
 
 const pacer = new Pacer({ jitterMs: config.REQUEST_JITTER_MS, minIntervalMs: config.REQUEST_MIN_INTERVAL_MS });
-const budget = new CallBudget({ max: config.UPSTREAM_MAX_CALLS, windowMs: config.UPSTREAM_WINDOW_MS });
+const budget = new CallBudget({ max: config.UPSTREAM_MAX_CALLS, windowMs: config.UPSTREAM_WINDOW_MS, reserve: config.UPSTREAM_RESERVED_CALLS });
 const telemetry = new Telemetry({
     windowMs: config.BLOCK_WARN_WINDOW_MS, warnPct: config.BLOCK_WARN_PCT, minSamples: config.BLOCK_WARN_MIN_SAMPLES, logger,
 });
@@ -428,9 +428,11 @@ async function getPage(route) {
 const MAX_OBSERVED = 200;
 const SENSITIVE_HEADER = /^(cookie|authorization|x-.*token.*|x-.*auth.*)$/i;
 
+const blockedByChrome = (req) => /inspector|blocked/i.test(req.failure()?.errorText || '');
+
+/** Records the page's own XHR/fetch calls - also the ones Chrome blocked while it loaded (blocked: true, never sent). */
 function watchApiTraffic(page) {
-    page.on('response', (res) => {
-        const req = res.request();
+    const record = (req, { status, contentType, blocked }) => {
         const type = req.resourceType();
         if (type !== 'xhr' && type !== 'fetch') return;
         if (req.url().includes('/cdn-cgi/')) return; // Cloudflare's own beacon/challenge traffic
@@ -444,13 +446,16 @@ function watchApiTraffic(page) {
         pool.observed.set(key, {
             method: req.method(),
             url: req.url(),
-            status: res.status(),
-            contentType: res.headers()['content-type'] || '',
+            status,
+            contentType,
+            ...(blocked ? { blocked: true } : {}),
             requestHeaders: headers,
             at: new Date().toISOString(),
         });
         if (pool.observed.size > MAX_OBSERVED) pool.observed.delete(pool.observed.keys().next().value);
-    });
+    };
+    page.on('response', (res) => record(res.request(), { status: res.status(), contentType: res.headers()['content-type'] || '' }));
+    page.on('requestfailed', (req) => { if (blockedByChrome(req)) record(req, { status: null, contentType: '', blocked: true }); });
 }
 
 function apiBaseSeen() {
@@ -524,6 +529,53 @@ async function parkSession(session) {
     await page.goto(TARGET_HOME_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
 }
 
+/**
+ * Sets the URL patterns Chrome itself blocks in a session page (DevTools Network.setBlockedURLs): a blocked request
+ * never leaves the browser. Its own DevTools session keeps a tiny response buffer, not the default ~100 MB. A Chrome
+ * that refuses the call only costs the saving: the page then loads everything, as before.
+ */
+async function blockRequests(session, patterns) {
+    try {
+        if (!session.cdp) {
+            session.cdp = await session.page.createCDPSession();
+            await session.cdp.send('Network.enable', { maxTotalBufferSize: 1_048_576, maxResourceBufferSize: 262_144 });
+        }
+        await session.cdp.send('Network.setBlockedURLs', { urls: patterns });
+        return true;
+    } catch (err) {
+        if (!PAGE_GONE.test(err.message)) logEvery(3_600_000, 'block', logWarn, `[session] request blocking unavailable (${err.message}) - pages load in full`);
+        return false;
+    }
+}
+
+/**
+ * Counts what a page sends to the site while it loads: requests that went out, requests Chrome blocked, and API calls -
+ * the page's own XHR/fetch calls under TARGET_API_BASE that were answered (not its document, scripts or styles, which
+ * are under it too when the API base is the site's origin). stop() ends the count and returns it.
+ */
+function countSiteTraffic(page) {
+    const hosts = new Set(TARGET_HOSTS);
+    const onSite = (req) => { try { return hosts.has(new URL(req.url()).hostname); } catch { return false; } };
+    const count = { requests: 0, blocked: 0, apiCalls: 0 };
+    const onRequest = (req) => { if (onSite(req)) count.requests++; };
+    const onFailed = (req) => { if (onSite(req) && blockedByChrome(req)) count.blocked++; };
+    const onResponse = (res) => {
+        const type = res.request().resourceType();
+        if ((type === 'xhr' || type === 'fetch') && underApiBase(new URL(res.url()))) count.apiCalls++;
+    };
+    page.on('request', onRequest);
+    page.on('requestfailed', onFailed);
+    page.on('response', onResponse);
+    return {
+        stop() {
+            page.off('request', onRequest);
+            page.off('requestfailed', onFailed);
+            page.off('response', onResponse);
+            return { ...count, sent: count.requests - count.blocked };
+        },
+    };
+}
+
 async function createSession(route, browser) {
     const context = await contextFor(route, browser);
     if (route.restoredContext !== context) {
@@ -544,19 +596,27 @@ async function createSession(route, browser) {
     const page = await context.newPage();
     const session = {
         id: ++sessionSeq, route, page, browser, createdAt: Date.now(), lastVerifiedAt: 0, challengeSolved: false,
-        parked: false, inflight: 0, dead: false, retired: false,
+        parked: false, inflight: 0, dead: false, retired: false, cdp: null, warmup: null,
     };
+    const traffic = countSiteTraffic(page);
+    const warmupBlock = [...SESSION_BLOCK_URLS, ...WARMUP_BLOCK_URLS];
     try {
         if (route.proxy?.username) await page.authenticate({ username: route.proxy.username, password: route.proxy.password });
         await page.setUserAgent(pool.userAgent);
         watchApiTraffic(page);
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
         page.on('close', () => markSessionBroken(session, 'page closed'));
+        // The page loads without what a session never needs - images, fonts, trackers, the front-end's page prefetches
+        // and its own data calls - so a warmup asks the site for a fraction of a full page load, and is over sooner.
+        if (warmupBlock.length) await blockRequests(session, warmupBlock);
         const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
         const status = res?.status() ?? 0;
         if (status >= 500) throw new Error(`warmup page answered HTTP ${status}`);
         const title = await page.title().catch(() => '');
         session.challengeSolved = isChallengeTitle(title);
+        // A challenge page loads whatever it needs - only the page's own data calls stay blocked - and the rest of the
+        // blocking is back once it has let the page through.
+        if (session.challengeSolved && SESSION_BLOCK_URLS.length) await blockRequests(session, WARMUP_BLOCK_URLS);
         if ((status === 403 || status === 429) && !session.challengeSolved) {
             // The site refuses this client right now (in such spells it refused the API calls too): back off as for an API
             // refusal, and keep the session that still works. With none left, this page is tried anyway - calls decide.
@@ -569,6 +629,7 @@ async function createSession(route, browser) {
             }
         }
         if (!(await waitForChallengeToClear(page, 30_000))) throw new Error('challenge page still showing after 30s');
+        if (session.challengeSolved && SESSION_BLOCK_URLS.length) await blockRequests(session, warmupBlock);
         // The site's own first calls set its cookies (e.g. a device id): let them finish. A page that never goes quiet
         // is no reason to fail - it loaded and shows no challenge, which is what a session needs.
         await page.waitForNetworkIdle({ idleTime: 500, timeout: 15_000 }).catch(() => {});
@@ -578,14 +639,22 @@ async function createSession(route, browser) {
         cookieStore.save();
         warnIfApiBaseUnseen();
         if (TARGET_PARK_URL && !parkingOff && status < 400) await parkSession(session);
+        // From here the page serves /api/fetch, which may ask for any endpoint: only what is never needed stays blocked.
+        if (WARMUP_BLOCK_URLS.length) await blockRequests(session, SESSION_BLOCK_URLS);
+        const w = traffic.stop();
+        session.warmup = w;
         log(`[session] #${session.id} ready${route.proxy ? ` via ${route.label}` : ''} (status ${status || '-'}, `
             + `${session.challengeSolved ? 'challenge solved' : 'no challenge shown'}, ${route.cookies.length} cookies, `
-            + `${pool.observed.size} API calls observed${session.parked ? `, parked on ${new URL(TARGET_PARK_URL).pathname}` : ''})`);
+            + `${w.sent} requests to the site, ${w.apiCalls} of them API calls${w.blocked ? `, ${w.blocked} blocked` : ''}`
+            + `${session.parked ? `, parked on ${new URL(TARGET_PARK_URL).pathname}` : ''})`);
         return session;
     } catch (err) {
         session.retired = true; // closing it below is not a breakage
         await page.close().catch(() => {});
         throw err;
+    } finally {
+        // The page's own API calls count against the site's limits like ours do: they take slots of the call budget.
+        budget.charge(traffic.stop().apiCalls);
     }
 }
 
@@ -925,30 +994,32 @@ async function fetchInSession(session, url, budgetMs, credentials) {
     }
 }
 
-/** Waits out a short 403/429 backoff when it fits this request's budget; otherwise throws UpstreamPausedError. */
 /**
- * Books one of the UPSTREAM_MAX_CALLS calls allowed per UPSTREAM_WINDOW_MIN, waiting for one when that fits this
- * request's time. Otherwise 503 at once and nothing goes out. A cached copy still inside its rule's normal stale window
- * may stand in (/api/fetch, not the longer pause window): Nahubet's match lists, asked every 5 minutes, always have one,
- * so its reads go on; match details are re-read every 10 minutes or more, so theirs are older and their caller sees
- * they were not re-read (Nahubet stops its detail reads for that round and keeps its last prices, with their real age).
+ * Books one of the UPSTREAM_MAX_CALLS calls allowed per UPSTREAM_WINDOW_MIN (pacer.js CallBudget), queueing for it when
+ * that fits this request's time - priority calls (whole match lists) ahead of the others. Otherwise 503 at once and
+ * nothing goes out. A cached copy still inside its rule's normal stale window may stand in (/api/fetch, not the longer
+ * pause window): Nahubet's match lists always have one, so its reads go on; match details are re-read every 10 minutes
+ * or more, so theirs are older and their caller sees they were not re-read (Nahubet stops its detail reads for that
+ * round and keeps its last prices, with their real age). Resolves with the slot's ticket - budget.refund() it when the
+ * call does not go out after all.
  */
-async function passBudget(left) {
-    for (;;) {
-        const waitMs = budget.take();
-        if (waitMs === 0) return;
-        if (waitMs > left() - 1500) {
-            budget.refused++;
-            const window = `${budget.windowMs / 60_000} min`;
-            logEvery(60_000, 'budget', log, `[budget] ${budget.max} calls to the site in the last ${window} - further calls get 503 `
-                + `until one fits again (next in ${Math.ceil(waitMs / 1000)}s)`);
-            throw Object.assign(new HttpError(503, `upstream call budget used up (${budget.max} calls in ${window}); next call fits in `
-                + `${Math.ceil(waitMs / 1000)}s`, {}, retryAfter(waitMs)), { budget: true });
-        }
-        await sleep(waitMs);
+async function passBudget(left, priority) {
+    try {
+        return await budget.acquire({ priority, maxWaitMs: Math.max(0, left() - 1500) });
+    } catch (err) {
+        if (!(err instanceof BudgetExceeded)) throw err;
+        const { used } = budget.snapshot();
+        const window = `${budget.windowMs / 60_000} min`;
+        const next = `${Math.ceil(err.waitMs / 1000)}s`;
+        logEvery(60_000, 'budget', log, `[budget] ${used} calls to the site in the last ${window}`
+            + `${budget.reserve ? ` (the last ${budget.reserve} of ${budget.max} kept for priority calls)` : ''}`
+            + ` - calls that cannot wait for a slot get 503 (next ${priority ? 'priority ' : ''}slot in ${next})`);
+        throw Object.assign(new HttpError(503, `upstream call budget used up (${used} calls in ${window}, at most ${budget.max}); `
+            + `next ${priority ? 'priority ' : ''}call fits in ${next}`, {}, retryAfter(err.waitMs)), { budget: true });
     }
 }
 
+/** Waits out a short 403/429 backoff when it fits this request's time; otherwise throws UpstreamPausedError. */
 async function passBlockGate(left) {
     for (;;) {
         const gate = backoff.check();
@@ -1000,22 +1071,25 @@ function otherRoute(current) {
 }
 
 /**
- * One upstream call on `route`: block gate -> session -> pacing -> fetch() in the session page. A challenge page is
- * answered by rebuilding the session (runUpstream), so it is not counted as a refusal - unless it comes back right
- * after that rebuild (`afterChallenge`).
+ * One upstream call on `route`: block gate -> session -> call budget -> pacing -> fetch() in the session page. A
+ * challenge page is answered by rebuilding the session (runUpstream), so it is not counted as a refusal - unless it
+ * comes back right after that rebuild (`afterChallenge`). The first call uses the budget slot runUpstream booked
+ * (`slot.ticket`); one that cannot go out leaves it there, to be used by the next try or given back.
  */
-async function attempt(route, url, left, credentials, endpointKey, track, { afterChallenge = false } = {}) {
+async function attempt(route, url, left, credentials, endpointKey, track, slot, { afterChallenge = false } = {}) {
     await passBlockGate(left);
-    const pace = async () => {
+    const book = async () => {
+        const ticket = slot.ticket ?? await passBudget(left, slot.priority);
+        slot.ticket = null;
         try {
             await pacer.pace({ maxWaitMs: Math.max(0, left() - 1000) });
         } catch (err) {
+            budget.refund(ticket); // nothing went out
             throw err instanceof PacingQueueFull ? new HttpError(503, err.message, {}, retryAfter(err.waitMs)) : err;
         }
     };
     let session = await getSession(route);
-    await passBudget(left);
-    await pace();
+    await book();
     track.reached = true;
     const t0 = performance.now();
     let r;
@@ -1025,8 +1099,7 @@ async function attempt(route, url, left, credentials, endpointKey, track, { afte
         if (!PAGE_GONE.test(err.message)) throw err;
         // The page reloaded, crashed or was replaced under this call: once more on the current session.
         session = await getSession(route);
-        await passBudget(left);
-        await pace();
+        await book();
         r = await fetchInSession(session, url, Math.max(1000, left()), credentials);
     }
     const ms = Math.round(performance.now() - t0);
@@ -1039,49 +1112,62 @@ async function attempt(route, url, left, credentials, endpointKey, track, { afte
     return r;
 }
 
-/** The raw upstream exchange, bounded by `deadline`. `reached` says whether a request actually went out. */
-async function runUpstream(url, deadline, endpointKey) {
+/**
+ * The raw upstream exchange, bounded by `deadline`. `reached` says whether a request actually went out. `priority`:
+ * the call goes ahead of others in the call budget's queue (UPSTREAM_PRIORITY_ENDPOINTS).
+ */
+async function runUpstream(url, deadline, endpointKey, priority = false) {
     const left = () => deadline - Date.now();
     const track = { reached: false, via: null, route: null };
+    const slot = { priority, ticket: null }; // the budget slot booked for the first call
     const work = (async () => {
         if (pool.activePages >= MAX_CONCURRENT_PAGES && pool.waiters.length >= MAX_QUEUE) return { busy: true };
         // Each call ahead of this one takes at least REQUEST_MIN_INTERVAL_MS: if they can't all go before
         // the deadline, say so now (503 + Retry-After) rather than time out at the end of it.
         const aheadMs = (pool.activePages + pool.waiters.length) * config.REQUEST_MIN_INTERVAL_MS;
         if (aheadMs > left() - 1000) return { paceFull: aheadMs };
-        await acquireSlot();
+        // Queue for the call budget before taking a page slot, so a call waiting for its turn never holds a page a list
+        // could use - and only while the 403/429 gate is open, so no slot is booked for a call that cannot go out.
+        await passBlockGate(left);
+        slot.ticket = await passBudget(left, priority);
         try {
-            if (left() < 1000) return { timeout: true }; // queued until (almost) the deadline: don't start a call that can't finish
-            let { route, via } = chooseRoute();
-            const call = async (credentials, preferAnotherRoute = false, afterChallenge = false) => {
-                const switched = preferAnotherRoute ? otherRoute(route) : null;
-                if (switched) ({ route, via } = switched);
-                Object.assign(track, { route, via });
-                try {
-                    return await attempt(route, url, left, credentials, endpointKey, track, { afterChallenge });
-                } catch (err) {
-                    const next = err.routeFailure ? otherRoute(route) : null; // this proxy's session can't be built right now
-                    if (!next) throw err;
-                    ({ route, via } = next);
+            await acquireSlot();
+            try {
+                if (left() < 1000) return { timeout: true }; // queued until (almost) the deadline: don't start a call that can't finish
+                let { route, via } = chooseRoute();
+                const call = async (credentials, preferAnotherRoute = false, afterChallenge = false) => {
+                    const switched = preferAnotherRoute ? otherRoute(route) : null;
+                    if (switched) ({ route, via } = switched);
                     Object.assign(track, { route, via });
-                    return attempt(route, url, left, credentials, endpointKey, track, { afterChallenge });
+                    try {
+                        return await attempt(route, url, left, credentials, endpointKey, track, slot, { afterChallenge });
+                    } catch (err) {
+                        const next = err.routeFailure ? otherRoute(route) : null; // this proxy's session can't be built right now
+                        if (!next) throw err;
+                        ({ route, via } = next);
+                        Object.assign(track, { route, via });
+                        return attempt(route, url, left, credentials, endpointKey, track, slot, { afterChallenge });
+                    }
+                };
+                let r = await call(preferredCredentials);
+                const challenged = !r.timeout && !r.error && looksLikeChallenge(r);
+                if (challenged) {
+                    log(`[api] challenge on API call via ${route.label} - rebuilding its session`);
+                    await refreshRoute(route, 'challenge on API call').catch(() => {});
+                    r = await call('include', false, true); // challenge => the API wants the clearance cookie; a second one is a refusal
                 }
-            };
-            let r = await call(preferredCredentials);
-            const challenged = !r.timeout && !r.error && looksLikeChallenge(r);
-            if (challenged) {
-                log(`[api] challenge on API call via ${route.label} - rebuilding its session`);
-                await refreshRoute(route, 'challenge on API call').catch(() => {});
-                r = await call('include', false, true); // challenge => the API wants the clearance cookie; a second one is a refusal
+                if ((r.error || TRANSIENT_STATUS.has(r.status)) && left() > 3000) {
+                    log(`[api] ${url.pathname}: transient failure via ${route.label} (${r.error || `HTTP ${r.status}`}) - retrying once`);
+                    await sleep(400 + Math.random() * 400);
+                    r = await call(preferredCredentials, Boolean(r.error), challenged); // a connection error: retry on another proxy if there is one
+                }
+                return r;
+            } finally {
+                releaseSlot();
             }
-            if ((r.error || TRANSIENT_STATUS.has(r.status)) && left() > 3000) {
-                log(`[api] ${url.pathname}: transient failure via ${route.label} (${r.error || `HTTP ${r.status}`}) - retrying once`);
-                await sleep(400 + Math.random() * 400);
-                r = await call(preferredCredentials, Boolean(r.error), challenged); // a connection error: retry on another proxy if there is one
-            }
-            return r;
         } finally {
-            releaseSlot();
+            budget.refund(slot.ticket); // booked, but no call went out (no session, the gate closed, the deadline came)
+            slot.ticket = null;
         }
     })();
     work.catch(() => {}); // if the deadline wins, nobody awaits work's own outcome
@@ -1104,7 +1190,7 @@ function answerDetails(r) {
  * One upstream API call, finished by `deadline`. Resolves to { status, body, etag, storedAt, credentials, via }
  * for a 2xx JSON response; throws HttpError otherwise. Feeds the circuit breaker.
  */
-async function fetchApi(url, deadline, endpointKey) {
+async function fetchApi(url, deadline, endpointKey, priority = false) {
     const gate = backoff.check();
     if (gate.paused) throw new UpstreamPausedError(gate); // don't even take a page slot during a pause
     const admit = breakerAdmit();
@@ -1115,7 +1201,7 @@ async function fetchApi(url, deadline, endpointKey) {
     let verdict = null; // 'ok' = upstream answered with JSON, 'fail' = it didn't, null = no verdict
     let failure = '';
     try {
-        const r = await runUpstream(url, deadline, endpointKey);
+        const r = await runUpstream(url, deadline, endpointKey, priority);
         if (r.busy) throw new HttpError(503, 'proxy busy: too many requests waiting for a page', {}, retryAfter(1000));
         if (r.paceFull) {
             throw new HttpError(503, `upstream pacing queue is full (about ${Math.ceil(r.paceFull / 1000)}s of calls ahead)`, {}, retryAfter(r.paceFull));
@@ -1334,6 +1420,18 @@ function resolveApiUrl(endpoint) {
     return url;
 }
 
+/**
+ * Whether a call goes first in the call budget's queue: the caller's X-Proxy-Priority (high, or normal/low) if it sent
+ * one, else whether its endpoint - path and query, as passed in ?endpoint= - starts with one of UPSTREAM_PRIORITY_ENDPOINTS.
+ */
+function callPriority(req, url) {
+    const asked = String(req.get('x-proxy-priority') || '').trim().toLowerCase();
+    if (asked === 'high') return true;
+    if (asked === 'normal' || asked === 'low') return false;
+    const endpoint = (endpointPathUnder(url, TARGET_API_BASE) ?? url.pathname) + url.search;
+    return config.UPSTREAM_PRIORITY_ENDPOINTS.some((prefix) => endpoint.startsWith(prefix));
+}
+
 function sendEntry(res, entry, state) {
     res.set({ 'X-Cache': state, Age: String(Math.floor((Date.now() - entry.storedAt) / 1000)), ETag: entry.etag });
     if (PROXY_MODE !== 'direct' && entry.via) res.set('X-Proxy', entry.via);
@@ -1417,6 +1515,7 @@ app.get('/health', (req, res) => {
             ageSec: s ? Math.round((now - s.createdAt) / 1000) : null,
             parked: s ? s.parked : null,
             parkingOff,
+            warmupCost: s?.warmup ?? null, // { requests, blocked, apiCalls, sent }: what loading this session asked of the site
             lastVerifiedAt: iso(s?.lastVerifiedAt),
             warmupError: primary.lastRefresh?.ok === false ? primary.lastRefresh.error : null,
             refreshing: Boolean(primary.refreshing),
@@ -1557,7 +1656,7 @@ app.get('/api/fetch', async (req, res) => {
         return sendError(res, err);
     }
     const key = url.href;
-    const endpointKey = url.pathname;
+    const endpointKey = endpointClass(url.pathname); // /metrics: one entry per endpoint, not per match
     const rule = ruleFor(url);
     const fresh = req.query.fresh === '1' || /no-cache/i.test(req.get('cache-control') || '');
     telemetry.request(endpointKey);
@@ -1577,7 +1676,7 @@ app.get('/api/fetch', async (req, res) => {
         } else {
             state = 'MISS';
             cache.misses++;
-            shared = fetchApi(url, deadline, endpointKey)
+            shared = fetchApi(url, deadline, endpointKey, callPriority(req, url))
                 .then((entry) => {
                     if (rule) cacheSet(key, entry, rule);
                     return entry;
@@ -1694,6 +1793,12 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`[pacing] ${jitterLo}-${jitterHi}ms jitter and at least ${config.REQUEST_MIN_INTERVAL_MS}ms between upstream calls; `
         + `${config.UPSTREAM_MAX_CALLS ? `at most ${config.UPSTREAM_MAX_CALLS} calls in any ${config.UPSTREAM_WINDOW_MS / 60_000} min; ` : ''}`
         + `403/429 backoff ${config.BLOCK_BACKOFF_STEPS_MS.map((ms) => `${ms / 1000}s`).join(' -> ')} -> pause ${config.BLOCK_PAUSE_MS / 60_000} min`);
+    if (config.UPSTREAM_MAX_CALLS) {
+        log(`[budget] priority calls (${config.UPSTREAM_PRIORITY_ENDPOINTS.join(', ') || 'X-Proxy-Priority: high'}) go first`
+            + `${config.UPSTREAM_RESERVED_CALLS ? ` and have ${config.UPSTREAM_RESERVED_CALLS} of the ${config.UPSTREAM_MAX_CALLS} slots to themselves` : ''}`);
+    }
+    log(`[session] pages load without ${SESSION_BLOCK_URLS.length ? `${SESSION_BLOCK_URLS.length} kinds of requests` : 'nothing blocked'}`
+        + `${WARMUP_BLOCK_URLS.length ? `, and without ${WARMUP_BLOCK_URLS.length} more until parked (SESSION_BLOCK_URLS, WARMUP_BLOCK_URLS)` : ''}`);
     if (cookiesOnDisk) log(`[cookies] read ${relative(cookiesOnDisk.file)} (${cookiesOnDisk.routes.join(', ') || 'empty'})`);
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it
     await orphanSweep;

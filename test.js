@@ -64,7 +64,7 @@ function client(base, headers = {}) {
         base,
         get: (pathname) => request(pathname),
         post: (pathname, { admin = true } = {}) => request(pathname, { method: 'POST', extraHeaders: admin ? { 'X-Proxy-Admin': '1' } : {} }),
-        api: (endpoint, query = '') => request(`/api/fetch?endpoint=${encodeURIComponent(endpoint)}${query}`),
+        api: (endpoint, query = '', extraHeaders = {}) => request(`/api/fetch?endpoint=${encodeURIComponent(endpoint)}${query}`, { extraHeaders }),
         json: async (pathname) => (await request(pathname)).body,
     };
 }
@@ -108,11 +108,14 @@ function printFailure(r) {
     if (r.body?.bodySnippet) note(`upstream body: ${r.body.bodySnippet.slice(0, 200).replace(/\s+/g, ' ')}`);
 }
 
-/** The ?endpoint= values of the GET JSON calls under TARGET_API_BASE that the site made while loading (/api/observed). */
+/**
+ * The ?endpoint= values of the GET JSON calls under TARGET_API_BASE that the site made while loading (/api/observed),
+ * including its data calls that the warmup kept from going out (blocked: true).
+ */
 async function observedEndpoints(c) {
     const observed = await c.json('/api/observed');
     return [...new Set((observed.calls ?? [])
-        .filter((call) => call.endpoint && call.method === 'GET' && call.status === 200 && /json/.test(call.contentType))
+        .filter((call) => call.endpoint && call.method === 'GET' && (call.blocked || (call.status === 200 && /json/.test(call.contentType))))
         .map((call) => call.endpoint))];
 }
 
@@ -330,15 +333,29 @@ async function runDiscoverLive() {
 
 async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl }) {
     console.log('\n===== mock: basics, operational endpoints, pacing =====');
-    const proxy = launch('pacing', ports.instances[0], { ...direct, REQUEST_JITTER_MS: '100-600', REQUEST_MIN_INTERVAL_MS: '300' });
+    // A cap far above what the checks use, so the budget counts what the warmup cost.
+    const proxy = launch('pacing', ports.instances[0], { ...direct, REQUEST_JITTER_MS: '100-600', REQUEST_MIN_INTERVAL_MS: '300', UPSTREAM_MAX_CALLS: '1000' });
     const c = client(proxy.url);
     const health = await waitForReady(c);
     if (!check(Boolean(health), 'proxy warmed up against the fake narobet.bet')) return proxy.kill();
     check(health.target?.homeUrl === homeUrl && health.target?.apiBase === direct.TARGET_ORIGIN,
         `/health target: sessions load ${health.target?.homeUrl}, API base ${health.target?.apiBase}`);
+
+    section('a warmup asks the site only for what a session needs (SESSION_BLOCK_URLS, WARMUP_BLOCK_URLS)');
+    const pageHits = PAGE_CALLS.map((e) => upstream.hits(e));
+    const blockedCalls = ((await c.json('/api/observed')).calls ?? []).filter((call) => call.blocked).map((call) => call.endpoint);
+    check(pageHits.every((n) => n === 0) && PAGE_CALLS.every((e) => blockedCalls.includes(e)),
+        `the page's own data calls were blocked in Chrome (site hits: ${pageHits.join(', ')}); /api/observed still lists them as blocked (${blockedCalls.join(', ')})`);
+    const ready = /\[session\] #\d+ ready \(.*?(\d+) requests to the site, (\d+) of them API calls, (\d+) blocked/.exec(proxy.log());
+    const warmHealth = await c.json('/health');
+    const charged = warmHealth.upstream?.budget?.charged;
+    check(Boolean(ready) && Number(ready[2]) === 0 && Number(ready[3]) >= PAGE_CALLS.length && charged === 0
+        && warmHealth.session?.warmupCost?.blocked === Number(ready[3]),
+        `the warmup says what it cost: ${ready ? ready.slice(1).join(' / ') : 'no ready line'} (sent / API / blocked); `
+        + `its pages and the challenge are no API calls: ${charged} charged to the call budget`);
     await checkEndpoints(c, MOCK_CASES);
-    const seen = await observedEndpoints(c);
-    check(PAGE_CALLS.every((e) => seen.includes(e)), `/api/observed lists the page's own API calls with their ?endpoint= (${seen.join(', ')})`);
+    const served = await c.api(PAGE_CALLS[1]);
+    check(served.status === 200, `after the warmup the session serves what the page was kept from asking: ${PAGE_CALLS[1]} -> ${served.status}`);
 
     section('the warm session page is parked: the site\'s own polling stops');
     const parked = await c.json('/health');
@@ -377,7 +394,7 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     const proxy = launch('cross-origin', ports.instances[4], {
         ...direct, TARGET_API_BASE: apiBase, CACHE_SPORTS_PREFIX: '/sports/fixtures', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
         TARGET_PARK_PATH: '/favicon.ico', // not a plain file of the mock site (404): sessions must stay on /home
-        UPSTREAM_MAX_CALLS: '3', UPSTREAM_WINDOW_MIN: '2', CACHE_SPORTS_TTL_MS: '2000', // a call budget small enough to use up here
+        UPSTREAM_MAX_CALLS: '4', UPSTREAM_RESERVED_CALLS: '1', UPSTREAM_WINDOW_MIN: '2', CACHE_SPORTS_TTL_MS: '2000', // a call budget small enough to use up here
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (site and API on different origins)')) return proxy.kill();
@@ -395,21 +412,27 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     const escape = await c.api('/../plain/');
     check(escape.status === 400, `?endpoint=/../plain/ (out of ${apiBase}) -> ${escape.status} (expected 400)`);
 
-    section('call budget: at most 3 upstream calls in 2 min (UPSTREAM_MAX_CALLS / UPSTREAM_WINDOW_MIN)');
+    section('call budget: at most 4 upstream calls in 2 min, the last one kept for priority calls (UPSTREAM_RESERVED_CALLS)');
     const second = await c.api('/plain/?budget=1');
     const third = await c.api('/plain/?budget=2');
     check(second.status === 200 && third.status === 200, `calls 2 and 3 -> ${second.status}, ${third.status}`);
     const over = await c.api('/plain/?budget=3');
     check(over.status === 503 && Number(over.retryAfter) > 0 && over.ms < 1000 && upstream.hits('/api/plain/?budget=3') === 0,
         `call 4 -> ${over.status} with Retry-After ${over.retryAfter}s in ${over.ms}ms, nothing sent upstream (${over.body?.error})`);
+    const list = await c.api('/plain/?budget=list', '', { 'X-Proxy-Priority': 'high' });
+    check(list.status === 200 && upstream.hits('/api/plain/?budget=list') === 1, `a priority call still gets the reserved slot -> ${list.status}`);
+    const overList = await c.api('/plain/?budget=list2', '', { 'X-Proxy-Priority': 'high' });
+    check(overList.status === 503 && overList.ms < 1000 && upstream.hits('/api/plain/?budget=list2') === 0,
+        `the next priority call -> ${overList.status} in ${overList.ms}ms: the cap holds for everyone`);
     await sleep(2100); // the fixture list stored by the first call is past its TTL (2 s), inside its stale window (2 min)
     const stale = await c.api(endpoint);
     check(stale.status === 200 && stale.cache === 'STALE' && /call budget used up/.test(stale.staleReason ?? ''),
         `a recent cached copy stands in over the budget -> ${stale.status} X-Cache: ${stale.cache} ("${stale.staleReason}"), like Nahubet's lists`);
     const budgetHealth = await c.json('/health');
     const b = budgetHealth.upstream?.budget;
-    check(b?.maxCalls === 3 && b.used === 3 && b.nextFreeInSec > 0 && budgetHealth.status === 'ready' && /\[budget\] 3 calls to the site/.test(proxy.log()),
-        `/health: budget ${b?.used}/${b?.maxCalls}, next free in ${b?.nextFreeInSec}s, status ${budgetHealth.status}; logged once`);
+    check(b?.maxCalls === 4 && b.used === 4 && b.reservedForPriority === 1 && b.nextFreeInSec > 0 && budgetHealth.status === 'ready'
+        && /\[budget\] 3 calls to the site in the last 2 min \(the last 1 of 4 kept for priority calls\)/.test(proxy.log()),
+        `/health: budget ${b?.used}/${b?.maxCalls} (${b?.reservedForPriority} reserved), next free in ${b?.nextFreeInSec}s, status ${budgetHealth.status}; logged once`);
     proxy.kill();
 }
 

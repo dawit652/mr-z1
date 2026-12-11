@@ -219,7 +219,7 @@ curl -s -X POST -H "X-Proxy-Admin: 1" "127.0.0.1:8080/session/refresh?resetBacko
 ```
 
 A refresh loads the target's home page (`TARGET_ORIGIN` + `TARGET_HOME_PATH`) in a new page (that
-is traffic to the site: about 50 requests for narobet.bet), parks it on `TARGET_PARK_PATH`, and swaps
+is traffic to the site: about 30 requests for narobet.bet, see "Lean warmups"), parks it on `TARGET_PARK_PATH`, and swaps
 it in when it is ready; requests keep using the old page until then. If the new page fails - the
 site refuses it (403/429), or Chrome had to be replaced - the old page keeps serving and the refresh
 is tried again later. Sessions also refresh on their own: every `SESSION_MAX_AGE_MIN` (6 h), when
@@ -250,8 +250,10 @@ curl -s 127.0.0.1:8080/metrics
   type, Retry-After, page title or message).
 - `circuitBreaker`: `closed` is normal; `open` means repeated network errors, timeouts or 5xx.
 - `pacing`: `minIntervalMs`, `jitterMs`, how many calls are `waiting`, and the most recent ones.
-- `budget`: the call cap - `maxCalls` per `windowMin`, how many are `used` now, `nextFreeInSec` when full, and how
-  many calls it has `refused` since start (also under `upstream.budget` in `/health`).
+- `budget`: the call cap - `maxCalls` per `windowMin`, of which `reservedForPriority` only go to priority calls; how
+  many are `used` now and how many calls are `queued` for a slot; `nextFreeInSec` / `nextPriorityFreeInSec` until the
+  next slot for each kind; how many calls it has `refused` and how many API calls of loading session pages it has
+  `charged` since start (also under `upstream.budget` in `/health`).
 - `proxies`: mode, available/benched, and whether calls are falling back to direct.
 
 What to do about common patterns:
@@ -263,24 +265,60 @@ What to do about common patterns:
 | `upstream4xx` has `404` | An endpoint moved | Compare with `GET /api/observed`, or run `node scripts/discover.js` |
 | `upstreamErrors` / `upstreamTimeouts` rising | Network or proxy trouble | `GET /health/proxies` - look for `failing` / `benched` |
 | `pacing.waiting` stays high | More uncached calls than the pace allows | Longer cache times, fewer distinct endpoints, or a smaller `REQUEST_MIN_INTERVAL_MS` if the site tolerates it |
-| `[budget] 25 calls to the site in the last 5 min` | Callers ask for more than the cap | Normal under load: extra calls get 503 and come again next round. Raise `UPSTREAM_MAX_CALLS` only if the site has stopped refusing |
+| `[budget] 22 calls to the site in the last 5 min (the last 3 of 25 kept for priority calls)` | Callers ask for more than the cap | Normal under load: extra calls get 503 and come again next round; lists still get their slots. Raise `UPSTREAM_MAX_CALLS` only if the site has stopped refusing |
+| `budget.queued` stays above 0 | Callers wait for slots | Normal for a few seconds after each read; for longer, callers ask for more than the cap allows |
 | `latencyMs.p95` climbing | The site or a proxy is slow | Compare endpoints and proxies |
 
 ## The call budget
 
 Pacing spaces calls out; the budget caps how many there are: at most `UPSTREAM_MAX_CALLS` (25) API
-calls to the site in any `UPSTREAM_WINDOW_MIN` (5) minutes, whatever the callers ask. A call that
-would go over waits when a slot frees within its time; otherwise nothing is sent, and it gets a cached
-copy still inside its rule's normal stale window (`X-Cache: STALE`, `X-Stale-Reason: upstream call
-budget used up ...`) or `503` with `Retry-After`. For Nahubet: its match lists, asked every 5 minutes,
-always have a recent copy, so its reads go on even when its results cross-check has used the budget;
-match details are re-read every 10 minutes or more, so they get the `503`, Nahubet stops its detail
-reads for that round (soonest kickoffs come first, so far-off matches wait) and its last prices keep
-their real age. Session page loads are not counted. The log says `[budget] ...` at most once a minute.
+calls to the site in any `UPSTREAM_WINDOW_MIN` (5) minutes, whatever the callers ask.
+
+Calls queue for a slot in arrival order, and **priority calls go first**: those whose endpoint starts
+with one of `UPSTREAM_PRIORITY_ENDPOINTS` (default `/api/sports/fixtures?` - a whole day's match list,
+hundreds of matches with their main prices, where a detail is one match), or that send
+`X-Proxy-Priority: high`. `UPSTREAM_RESERVED_CALLS` of the slots (default 3, at most a fifth of the
+cap) only ever go to priority calls, so details can never use up what the lists need. Waiting calls
+are served one per freed slot instead of racing for it, and a slot booked for a call that then never
+went out (no session yet, the 403/429 gate closed, the deadline came) is given back at once. The API
+calls a session page makes itself while it loads count too (`charged`): the site counts them as well.
+
+A call that would go over waits in the queue when its slot frees within its time; otherwise nothing is
+sent, and it gets a cached copy still inside its rule's normal stale window (`X-Cache: STALE`,
+`X-Stale-Reason: upstream call budget used up ...`) or `503` with `Retry-After` - at once, not after
+waiting. For Nahubet: its match lists go first and have slots of their own, so its reads go on even
+when its results cross-check has used the budget; match details are re-read every 10 minutes or more,
+so they get the `503`, Nahubet stops its detail reads for that round (soonest kickoffs come first, so
+far-off matches wait) and its last prices keep their real age. The log says `[budget] ...` at most
+once a minute.
 
 Why: on 11 Dec 2026, with the session page parked, narobet.bet still banned the server for 15-25
 minutes after about 40 calls every 5 minutes - a timed ban that silence did not lift. Its block page
-is a plain `403 Forbidden`.
+is a plain `403 Forbidden`. Before the queue, waiting calls all woke when a slot freed and one won at
+random, so a day's list could lose its slot to one match's detail and fail.
+
+## Lean warmups
+
+A session page only holds the site's origin and cookies for API calls, so it loads the home page
+without what it never needs, blocked inside Chrome (DevTools request blocking: a blocked request never
+leaves the browser):
+
+- `SESSION_BLOCK_URLS` - for the page's whole life: images (`/_next/image`, `*.png` ...), fonts, media,
+  analytics.
+- `WARMUP_BLOCK_URLS` - only while it loads, until it is parked: the front-end's page prefetches
+  (`?_rsc=`) and the site's data calls for what the home page shows (`/api/sports/*`, `/api/bonus/*`
+  ...). The calls that set the session's cookies (`/api/device`, `/api/auth/session`) still go out.
+  Lifted before the session serves a call, so `/api/fetch` can ask for any endpoint.
+
+Measured on narobet.bet (11 Dec 2026): a full home page load sent ~100 requests to the site and never
+went quiet, so every warmup took its full 15 s of waiting while the page kept polling; with the
+blocking, 32 requests (4 of them API calls) and ready in a few seconds, with the same cookies and a
+working API call. During a Cloudflare challenge only the data calls stay blocked; the challenge loads
+whatever it needs.
+`/api/observed` still lists the calls the page wanted to make, as `blocked: true`. Patterns are
+comma-separated, `*` matches anything; `off` turns a list off. A pattern that would match the home or
+park page itself is left out with a warning. The `[session] #N ready (...)` line says what each
+warmup cost: requests sent, how many were API calls, how many were blocked.
 
 ## How 403 / 429 are handled
 

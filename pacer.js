@@ -69,45 +69,149 @@ export class TokenBucket {
     }
 }
 
+/** A call that cannot get a slot of the call budget within the time it has. Nothing was booked for it. */
+export class BudgetExceeded extends Error {
+    constructor(waitMs) {
+        super(`upstream call budget used up; the next call fits in ${Math.ceil(waitMs / 1000)}s`);
+        this.name = 'BudgetExceeded';
+        this.waitMs = waitMs;
+    }
+}
+
 /**
- * At most `max` calls in any `windowMs` (sliding window); max 0 = no limit. take() books a call now and returns 0,
- * or books nothing and returns how long until one fits. Pacing spaces calls out; this caps how many there are -
- * narobet.bet bans the server's address for 15-25 minutes after too many calls in a few minutes (11 Dec 2026),
- * however well spaced. `now` is injectable for tests.
+ * At most `max` calls in any `windowMs` (sliding window); max 0 = no limit. Pacing spaces calls out; this caps how
+ * many there are - narobet.bet bans the server's address for 15-25 minutes after too many calls in a few minutes
+ * (11 Dec 2026), however well spaced.
+ *
+ * Callers queue for a slot in arrival order, priority calls (a whole day's match list) ahead of the others (one
+ * match's detail), and `reserve` slots are only ever given to priority calls: single-match calls cannot use up what
+ * the lists need. Waiting callers no longer race each other for a freed slot. A caller that would wait longer than
+ * it can afford is refused at once (BudgetExceeded) and nothing is booked; a slot booked for a call that then never
+ * went out is given back (refund). `now`, `setTimer` and `clearTimer` are injectable for tests.
  */
 export class CallBudget {
-    constructor({ max = 0, windowMs = 5 * 60_000, now = Date.now } = {}) {
-        Object.assign(this, { max, windowMs, now });
-        this.times = []; // when each call in the window was booked, oldest first
+    constructor({ max = 0, windowMs = 5 * 60_000, reserve = 0, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+        Object.assign(this, { max, windowMs, now, setTimer, clearTimer });
+        this.reserve = max > 0 ? Math.min(Math.max(0, reserve), max - 1) : 0;
+        this.times = [];   // when each call in the window was booked, oldest first
+        this.queue = [];   // callers waiting for a slot: priority ones first, each kind in arrival order
+        this.timer = null; // wakes the queue when the next slot frees
         this.refused = 0;
+        this.charged = 0;  // calls counted after the fact: the session page's own API calls while it loads
     }
 
     #prune(t) {
         while (this.times.length && this.times[0] <= t - this.windowMs) this.times.shift();
     }
 
-    /** Books a call and returns 0, or returns the ms until the oldest booked call leaves the window. */
-    take() {
+    #limit(priority) {
+        return priority ? this.max : this.max - this.reserve;
+    }
+
+    #ahead(priority) {
+        return priority ? this.queue.filter((w) => w.priority).length : this.queue.length;
+    }
+
+    /** ms from `t` until a caller of `limit` with `ahead` callers before it gets a slot (each of them books one first). */
+    #waitFor(limit, ahead, t) {
+        const index = this.times.length - limit + ahead; // the booked call whose leaving frees our slot
+        if (index < 0) return 0;
+        if (index >= this.times.length) return this.windowMs; // only after calls that are not even booked yet
+        return Math.max(0, this.times[index] + this.windowMs - t);
+    }
+
+    #book(t) {
+        this.times.push(t);
+        return { at: t, refunded: false };
+    }
+
+    /** Hands freed slots to the waiters at the head of the queue, then sleeps until the next slot frees. */
+    #drain() {
+        if (this.timer) this.clearTimer(this.timer);
+        this.timer = null;
+        const t = this.now();
+        this.#prune(t);
+        while (this.queue.length && this.times.length < this.#limit(this.queue[0].priority)) {
+            const waiter = this.queue.shift();
+            if (waiter.timer) this.clearTimer(waiter.timer);
+            waiter.resolve(this.#book(t));
+        }
+        if (!this.queue.length) return;
+        this.timer = this.setTimer(() => { this.timer = null; this.#drain(); },
+            Math.max(1, this.#waitFor(this.#limit(this.queue[0].priority), 0, t)));
+        this.timer?.unref?.();
+    }
+
+    /** ms until a call of this kind, asked now, would get its slot (0: at once). */
+    estimateWaitMs(priority = false) {
         if (!this.max) return 0;
         const t = this.now();
         this.#prune(t);
-        if (this.times.length < this.max) {
-            this.times.push(t);
-            return 0;
+        return this.#waitFor(this.#limit(priority), this.#ahead(priority), t);
+    }
+
+    /**
+     * Books a slot for one call, waiting in the queue for up to `maxWaitMs`. Resolves with a ticket (null when there
+     * is no cap) to pass to refund() if the call does not go out after all. Rejects with BudgetExceeded and books
+     * nothing when the wait is too long - at once when that is already known.
+     */
+    acquire({ priority = false, maxWaitMs = Infinity } = {}) {
+        if (!this.max) return Promise.resolve(null);
+        const waitMs = this.estimateWaitMs(priority);
+        if (waitMs > maxWaitMs) {
+            this.refused++;
+            return Promise.reject(new BudgetExceeded(waitMs));
         }
-        return this.times[0] + this.windowMs - t;
+        return new Promise((resolve, reject) => {
+            const waiter = { priority, resolve, reject, timer: null };
+            const firstOther = priority ? this.queue.findIndex((w) => !w.priority) : -1;
+            this.queue.splice(firstOther === -1 ? this.queue.length : firstOther, 0, waiter);
+            if (Number.isFinite(maxWaitMs)) {
+                waiter.timer = this.setTimer(() => {
+                    const i = this.queue.indexOf(waiter);
+                    if (i === -1) return;
+                    this.queue.splice(i, 1);
+                    this.refused++;
+                    reject(new BudgetExceeded(this.estimateWaitMs(priority)));
+                    this.#drain();
+                }, maxWaitMs);
+                waiter.timer?.unref?.();
+            }
+            this.#drain();
+        });
+    }
+
+    /** Gives back the slot of a call that never went out (the gate closed, no session...). */
+    refund(ticket) {
+        if (!ticket || ticket.refunded) return;
+        ticket.refunded = true;
+        const i = this.times.lastIndexOf(ticket.at);
+        if (i !== -1) this.times.splice(i, 1);
+        if (this.queue.length) this.#drain();
+    }
+
+    /** Counts `n` calls that went out without asking first - the session page's own API calls while it loads. */
+    charge(n = 1) {
+        if (!this.max || n <= 0) return;
+        const t = this.now();
+        for (let i = 0; i < n; i++) this.times.push(t);
+        this.charged += n;
     }
 
     snapshot() {
         const t = this.now();
         this.#prune(t);
-        const full = this.max > 0 && this.times.length >= this.max;
+        const inSec = (ms) => Math.ceil(ms / 1000);
         return {
             maxCalls: this.max,
             windowMin: this.windowMs / 60_000,
+            reservedForPriority: this.reserve,
             used: this.times.length,
-            nextFreeInSec: full ? Math.ceil((this.times[0] + this.windowMs - t) / 1000) : 0,
+            queued: this.queue.length,
+            nextFreeInSec: this.max ? inSec(this.#waitFor(this.#limit(false), 0, t)) : 0,
+            nextPriorityFreeInSec: this.max ? inSec(this.#waitFor(this.#limit(true), 0, t)) : 0,
             refused: this.refused,
+            charged: this.charged,
         };
     }
 }
