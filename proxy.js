@@ -8,7 +8,8 @@ import express from 'express';
 import puppeteer from 'puppeteer';
 import { config, ROOT } from './config/env.js';
 import { BudgetExceeded, CallBudget, Pacer, PacingQueueFull } from './pacer.js';
-import { ProxyPool } from './proxy-pool.js';
+import { AddressPool } from './addresses.js';
+import { EgressRelay, hostRulesFrom } from './egress-relay.js';
 import { Telemetry } from './telemetry.js';
 import { BlockBackoff, parseRetryAfter } from './session.js';
 import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js';
@@ -33,6 +34,9 @@ const SUPERVISED = typeof process.send === 'function'; // started by start.js (I
 // Tags our Chrome so copies orphaned by a crashed run can be found and killed. Chrome ignores unknown switches.
 const INSTANCE_MARKER = `--mr-hulu1-proxy=port${String(PORT).padStart(5, '0')}`;
 const IDLE_ROUTE_MS = 10 * 60_000; // sessions of routes nobody used for this long are closed
+// A call refused on one address goes again from the next one at most this often, and only with this much of its time left.
+const MAX_ADDRESS_MOVES = 2;
+const ADDRESS_MOVE_MIN_MS = 8_000;
 
 // ---------------------------------------------------------------------------
 // Logging and helpers
@@ -64,6 +68,16 @@ class HttpError extends Error {
         this.status = status;
         this.extra = extra;     // merged into the JSON error body
         this.headers = headers; // e.g. Retry-After
+    }
+}
+
+/** Every address rests after refusals (addresses.js): nothing goes out until the first one is back. */
+class AddressesRestingError extends HttpError {
+    constructor(retryInMs) {
+        const secs = Math.ceil(retryInMs / 1000);
+        super(503, `every address was refused (403/429) and rests - the first is back in ${secs}s`,
+            { addresses: { allResting: true, retryInSec: secs } }, retryAfter(retryInMs));
+        this.gateClosed = true; // like a pause: cached copies stand in
     }
 }
 
@@ -109,7 +123,16 @@ const telemetry = new Telemetry({
 const backoff = new BlockBackoff({
     stepsMs: config.BLOCK_BACKOFF_STEPS_MS, pauseMs: config.BLOCK_PAUSE_MS, resetAfterOk: config.BLOCK_RESET_AFTER_OK, logger,
 });
-const proxyPool = new ProxyPool({ mode: PROXY_MODE, benchMs: config.PROXY_BENCH_MS, failThreshold: config.PROXY_FAIL_THRESHOLD });
+// This server's own addresses other than its default route (ipv4, ipv6, <ip>, <ip>/<bits>) go out through the relay.
+const relay = config.ADDRESSES.some((a) => a.kind === 'local' || a.kind === 'prefix')
+    ? await new EgressRelay({ hostRules: hostRulesFrom(CHROME_EXTRA_ARGS), logger }).start()
+    : null;
+const addressPool = new AddressPool({
+    mode: PROXY_MODE, addresses: config.ADDRESSES, lastResortDirect: config.ADDRESS_LAST_RESORT_DIRECT,
+    restMs: config.ADDRESS_REST_MS, restMaxMs: config.ADDRESS_REST_MAX_MS, freshTries: config.ADDRESS_FRESH_TRIES,
+    benchMs: config.PROXY_BENCH_MS, failThreshold: config.PROXY_FAIL_THRESHOLD,
+    localEgress: relay ? (bind) => relay.register(bind) : null,
+});
 const cookieStore = new CookieStore({
     file: config.COOKIES_FILE, legacyFiles: [path.join(config.STATE_DIR, `cookies-${PORT}.json`)], logger,
 });
@@ -158,20 +181,22 @@ process.on('message', (msg) => { if (msg?.cmd === 'shutdown') shutdown('stop req
 process.on('disconnect', () => shutdown('start.js went away')); // never outlive the supervisor
 
 // ---------------------------------------------------------------------------
-// Routes: how upstream calls leave this server - "direct", or through one proxy from proxies.txt.
-// Each route has its own browser context, so its own cookies (a Cloudflare clearance only works
-// from the IP that earned it), and its own warmed-up session page.
+// Routes: one per address calls leave from (addresses.js) - "direct", one of this server's own addresses through the
+// relay, a proxy, a gateway session. Each route has its own browser context, so its own cookies (a Cloudflare
+// clearance only works from the IP that earned it), and its own warmed-up session page.
 // ---------------------------------------------------------------------------
 
-const routeKeyFor = (entry) => (entry ? `proxy:${entry.id}` : 'direct');
+const routeKeyFor = (entry) => entry?.key ?? 'direct';
 const hasLiveSession = (route) => Boolean(route?.session && !route.session.dead && route.session.browser.connected);
 
+/** The route of an address entry (addresses.js), or of "direct" as the last resort (null). */
 function routeFor(entry) {
     const key = routeKeyFor(entry);
     let route = routes.get(key);
     if (!route) {
-        const label = entry ? entry.id : 'direct';
-        const saved = cookieStore.usableFor(key);
+        const label = entry ? entry.label : 'direct';
+        // A generated address (gateway session, prefix) is used once: its cookies are neither restored nor saved.
+        const saved = entry?.generated ? { cookies: [], reason: null } : cookieStore.usableFor(key);
         if (saved.reason && saved.reason !== 'no saved cookies') {
             log(`[cookies] ${label}: not restoring saved cookies - ${saved.reason}`);
         }
@@ -187,7 +212,9 @@ function routeFor(entry) {
         route = {
             key,
             label,
-            proxy: entry,
+            proxy: entry?.server ? entry : null, // the proxy Chrome goes through (null: its own connection)
+            address: entry ? { slotId: entry.slotId, key: entry.key } : null, // null: "direct" as the last resort
+            generated: Boolean(entry?.generated),
             removed: false,
             context: null,           // its browser context (proxy routes; direct uses the default context)
             contextBrowser: null,
@@ -206,22 +233,34 @@ function routeFor(entry) {
         };
         routes.set(key, route);
     } else if (entry) {
-        route.proxy = entry; // latest entry after a proxies.txt reload
+        route.proxy = entry.server ? entry : null; // latest entry after a proxies.txt reload
+        route.address = { slotId: entry.slotId, key: entry.key };
     }
     return route;
 }
 
 const directRoute = routeFor(null);
 
-/** Routes that should have a warm session right now. */
+/** Routes that should have a warm session right now: the address in use, the standby ones (pool), every available one (round-robin, random). */
 function wantedRoutes() {
-    if (PROXY_MODE === 'direct') return [directRoute];
-    const healthy = proxyPool.entries.filter((e) => !proxyPool.isBenched(e));
-    if (!healthy.length) return [directRoute]; // every proxy benched: calls fall back to direct
-    return PROXY_MODE === 'pool' ? [routeFor(healthy[0])] : healthy.map(routeFor);
+    const slots = addressPool.wanted({ standby: config.ADDRESS_STANDBY });
+    if (slots.length) return slots.map((slot) => routeFor(slot.entry));
+    return addressPool.lastResortDirect ? [directRoute] : []; // every proxy benched or resting: calls fall back to direct
 }
 
-const primaryRoute = () => wantedRoutes()[0];
+/** The route calls go to now - or, while every address rests, the first address's (what /health reports on). */
+const primaryRoute = () => wantedRoutes()[0] ?? routes.get(addressPool.slots[0]?.entry?.key) ?? directRoute;
+
+/** Closes the route of an address that is no longer used (a refused generated address, a proxy removed or changed). */
+function dropRoute(entry, reason, { forget = true } = {}) {
+    const route = routes.get(entry.key);
+    if (route) {
+        if (forget) route.removed = true;
+        retireRoute(route, reason);
+        if (forget) routes.delete(route.key);
+    }
+    if (forget && entry.release) setTimeout(entry.release, REQUEST_TIMEOUT_MS + 5_000).unref(); // its relay login
+}
 
 function loadProxyFile() {
     let text = '';
@@ -230,25 +269,25 @@ function loadProxyFile() {
     } catch (err) {
         logWarn(`[proxies] cannot read ${config.PROXY_FILE}: ${err.code || err.message}`);
     }
-    const result = proxyPool.load(text);
+    const result = addressPool.loadProxies(text);
     const fileName = path.basename(config.PROXY_FILE);
     for (const e of result.errors) logWarn(`[proxies] ${fileName} line ${e.line}: ${e.message}`);
-    // Proxies that were removed, or whose address or credentials changed, start over.
-    for (const id of [...result.removed, ...result.changed]) {
-        const route = routes.get(`proxy:${id}`);
-        if (!route) continue;
-        const removed = result.removed.includes(id);
-        route.removed = removed;
-        retireRoute(route, removed ? `removed from ${fileName}` : `changed in ${fileName}`);
-        if (removed) routes.delete(route.key);
+    // Proxies that were removed, or whose address, credentials or gateway line changed, start over.
+    for (const entry of result.retired) {
+        const removed = result.removed.includes(entry.slotId);
+        dropRoute(entry, removed ? `removed from ${fileName}` : `changed in ${fileName}`, { forget: removed || entry.generated });
     }
-    for (const entry of proxyPool.entries) routeFor(entry);
-    log(`[proxies] mode ${PROXY_MODE}: ${proxyPool.size} proxies in ${fileName}`
+    const gateways = addressPool.fileSlots.filter((s) => s.kind === 'gateway').length;
+    log(`[proxies] mode ${PROXY_MODE}: ${addressPool.fileSlots.length} proxies in ${fileName}${gateways ? ` (${gateways} rotating gateway(s))` : ''}`
         + (result.added.length || result.removed.length ? ` (${result.added.length} added, ${result.removed.length} removed)` : ''));
-    if (!proxyPool.size) logWarn(`[proxies] PROXY_MODE=${PROXY_MODE} but ${fileName} has no usable proxies - calls go direct (X-Proxy: fallback)`);
+    if (!addressPool.fileSlots.length) {
+        logWarn(addressPool.lastResortDirect
+            ? `[proxies] PROXY_MODE=${PROXY_MODE} but ${fileName} has no usable proxies - calls go direct (X-Proxy: fallback)`
+            : `[proxies] ADDRESSES lists proxies but ${fileName} has no usable proxies - the other addresses carry the calls`);
+    }
     return result;
 }
-if (PROXY_MODE !== 'direct') loadProxyFile();
+if (addressPool.usesProxyFile) loadProxyFile();
 
 // ---------------------------------------------------------------------------
 // Browser - one Chrome shared by all routes
@@ -618,12 +657,17 @@ async function createSession(route, browser) {
         // blocking is back once it has let the page through.
         if (session.challengeSolved && SESSION_BLOCK_URLS.length) await blockRequests(session, WARMUP_BLOCK_URLS);
         if ((status === 403 || status === 429) && !session.challengeSolved) {
-            // The site refuses this client right now (in such spells it refused the API calls too): back off as for an API
-            // refusal, and keep the session that still works. With none left, this page is tried anyway - calls decide.
-            backoff.record(status, {
+            // The site refuses this address right now (in such spells it refused the API calls too). With another address
+            // to go to, this one rests and the next takes over; otherwise back off as for an API refusal and keep the
+            // session that still works. With none left, this page is tried anyway - calls decide.
+            const outcome = refusal(route, status, {
                 retryAfterMs: parseRetryAfter(res.headers()['retry-after']),
                 detail: `warmup ${new URL(TARGET_HOME_URL).pathname}: ${title ? `"${title.replace(/\s+/g, ' ').trim().slice(0, 100)}"` : 'no title'}`,
             });
+            if (outcome.rotated) {
+                throw Object.assign(new Error(`warmup page answered HTTP ${status} - ${route.label} rests, another address takes over`),
+                    { refused: true, routeFailure: true });
+            }
             if (hasLiveSession(route)) {
                 throw Object.assign(new Error(`warmup page answered HTTP ${status} - the current session keeps serving`), { refused: true });
             }
@@ -708,11 +752,17 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
     if (!manual) {
         const gate = backoff.check();
         if (!gate.open) return Promise.reject(new UpstreamPausedError(gate)); // no traffic to the site while it refuses us
+        const slot = route.address && addressPool.rotating ? addressPool.get(route.address.slotId) : null;
+        if (slot && addressPool.isResting(slot)) {
+            // No page loads from an address the site refused until its rest is over.
+            return Promise.reject(Object.assign(new HttpError(503, `${route.label} rests after a refusal (${addressPool.statusOf(slot)})`,
+                {}, retryAfter(slot.stats.restUntil - Date.now())), { routeFailure: true }));
+        }
         const waitMs = route.nextRefreshAt - Date.now();
         if (waitMs > 0) {
             return Promise.reject(Object.assign(new HttpError(503,
                 `session for ${route.label} unavailable (${route.lastRefresh?.error || reason}); next attempt in ${Math.ceil(waitMs / 1000)}s`,
-                {}, retryAfter(waitMs)), { routeFailure: Boolean(route.proxy) }));
+                {}, retryAfter(waitMs)), { routeFailure: canMoveOn(route) }));
         }
     }
     const seenGeneration = pool.generation;
@@ -731,7 +781,7 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
             route.refreshFailures = 0;
             route.nextRefreshAt = 0;
             route.lastRefresh = { at: Date.now(), reason, ok: true };
-            reportProxy(route, true);
+            reportAddress(route, true);
             if (old && old !== session) retireSession(old);
             return session;
         } catch (err) {
@@ -746,15 +796,20 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
                 route.nextRefreshAt = Date.now() + backoffMs;
                 logError(`[session] ${route.label}: refresh failed: ${err.message} `
                     + `(${route.refreshFailures} in a row; next try in ${backoffMs / 1000}s)`);
-                if (PROXY_FAULT.test(err.message)) reportProxy(route, false, `warmup: ${err.message}`);
+                if (PROXY_FAULT.test(err.message)) reportAddress(route, false, `warmup: ${err.message}`);
             }
-            if (route.proxy) err.routeFailure = true;
+            if (canMoveOn(route)) err.routeFailure = true;
             throw err;
         } finally {
             route.refreshing = null;
         }
     })();
     return route.refreshing;
+}
+
+/** Whether a call that cannot use `route` may go to another address instead (a proxy, or any address of a rotating pool). */
+function canMoveOn(route) {
+    return Boolean(route.proxy) || Boolean(route.address && addressPool.rotating);
 }
 
 /** The route's healthy session, building one first if it has none. */
@@ -765,10 +820,10 @@ async function getSession(route) {
     } catch (err) {
         if (err instanceof HttpError) throw err;
         throw Object.assign(new HttpError(503, `session for ${route.label} unavailable: ${err.message}`, {}, retryAfter(5000)),
-            { routeFailure: Boolean(route.proxy) });
+            { routeFailure: canMoveOn(route) });
     }
     if (hasLiveSession(route)) return route.session;
-    throw Object.assign(new HttpError(503, `session for ${route.label} unavailable`, {}, retryAfter(5000)), { routeFailure: Boolean(route.proxy) });
+    throw Object.assign(new HttpError(503, `session for ${route.label} unavailable`, {}, retryAfter(5000)), { routeFailure: canMoveOn(route) });
 }
 
 // ---------------------------------------------------------------------------
@@ -783,7 +838,7 @@ async function snapshotCookies(route, { browser = route.session?.browser, force 
     route.cookiesAt = Date.now();
     try {
         route.cookies = (await context.cookies()).map(pickCookie);
-        cookieStore.set(route.key, route.cookies);
+        if (!route.generated) cookieStore.set(route.key, route.cookies); // a generated address is never used again
     } catch { /* browser went away mid-call */ }
 }
 
@@ -877,10 +932,49 @@ function describeRefusal(r) {
     ].filter(Boolean).join(', ');
 }
 
-/** Feeds an upstream answer to the 403/429 backoff, with what a refusal said and how long it asks us to wait. */
-function recordAnswer(r, url) {
-    if (r.status !== 403 && r.status !== 429) return backoff.record(r.status);
-    return backoff.record(r.status, { retryAfterMs: parseRetryAfter(r.retryAfter), detail: `${url.pathname}: ${describeRefusal(r)}` });
+/**
+ * Feeds an upstream answer on `route` to the backoff, a 403/429 through refusal() with what it said and how long it
+ * asks us to wait. Returns refusal()'s outcome for a 403/429, else null.
+ */
+function recordAnswer(r, url, route) {
+    if (r.status !== 403 && r.status !== 429) {
+        if (r.status >= 200 && r.status < 300 && route.address) addressPool.answered(route.address.slotId, route.address.key);
+        backoff.record(r.status);
+        return null;
+    }
+    return refusal(route, r.status, { retryAfterMs: parseRetryAfter(r.retryAfter), detail: `${url.pathname}: ${describeRefusal(r)}` });
+}
+
+const fmtWait = (ms) => (ms >= 90_000 ? `${Math.round(ms / 60_000)} min` : `${Math.ceil(ms / 1000)}s`);
+const addressChanges = { count: 0, last: null }; // for /health: how often calls moved to another address, and the latest move
+
+/**
+ * The site refused a call or warmup on `route` (403/429, not a challenge). With another address to go to (a rotating
+ * pool, addresses.js), this address rests - a generated one is dropped for a fresh one - and calls move on, while the
+ * gate stays open for the others. Otherwise every call backs off together (session.js), as with one address.
+ * Returns { rotated }: whether a change of address handles it.
+ */
+function refusal(route, status, { retryAfterMs = 0, detail = null } = {}) {
+    const out = route.address ? addressPool.refuse(route.address.slotId, route.address.key, { status, retryAfterMs, detail }) : null;
+    if (!out) {
+        backoff.record(status, { retryAfterMs, detail });
+        return { rotated: false };
+    }
+    if (out.repeat) return { rotated: true }; // a call that was on its way when the address was refused
+    if (out.dropped) dropRoute(out.dropped, 'refused - a fresh address takes its place');
+    const next = addressPool.peek();
+    const to = next ? (next === out.slot ? `a fresh address of ${next.id}` : next.entry?.label ?? next.id)
+        : addressPool.lastResortDirect ? 'direct (last resort)' : null;
+    const what = `${route.label} refused (${status}${detail ? `, ${detail}` : ''})`;
+    if (out.restMs) logWarn(`[addresses] ${what} - it rests ${fmtWait(out.restMs)}${to ? `; calls move to ${to}` : ''}`);
+    else logWarn(`[addresses] ${what} - ${to} takes over`);
+    if (!to) {
+        logCritical(`[addresses] every address is resting after refusals - calls wait until the first is back in `
+            + `${fmtWait(addressPool.nextAvailableInMs())} (cached data is served as STALE meanwhile)`);
+    }
+    addressChanges.count++;
+    addressChanges.last = { at: Date.now(), from: route.label, to, status, detail, restMs: out.restMs };
+    return { rotated: true };
 }
 
 // Errors meaning the session page reloaded, crashed or was replaced under an in-flight call.
@@ -938,7 +1032,8 @@ function breakerFailure(message, endpointKey) {
     breaker.openUntil = Date.now() + openMs;
     credentialsConfirmed = false; // let the next probe re-check both credential modes
     logError(`[upstream] circuit OPEN for ${openMs / 1000}s after ${breaker.failures} failures in a row (last: ${message})`);
-    refreshRoute(primaryRoute(), 'circuit opened').catch(() => {}); // a bad session is one possible cause
+    const route = wantedRoutes()[0];
+    if (route) refreshRoute(route, 'circuit opened').catch(() => {}); // a bad session is one possible cause
 }
 
 function breakerProbeAborted() {
@@ -1029,12 +1124,16 @@ async function passBlockGate(left) {
     }
 }
 
-function reportProxy(route, ok, reason) {
-    if (!route.proxy) return;
-    if (!proxyPool.report(route.proxy, ok, reason)) return;
-    logWarn(`[proxies] ${route.label} benched for ${config.PROXY_BENCH_MS / 60_000} min after `
+/** The network outcome of a call or warmup on `route` (ok: it reached the site); connection failures bench an address. */
+function reportAddress(route, ok, reason) {
+    if (!route.address) return;
+    if (!addressPool.report(route.address.slotId, route.address.key, ok, reason)) return;
+    logWarn(`[addresses] ${route.label} benched for ${config.PROXY_BENCH_MS / 60_000} min after `
         + `${config.PROXY_FAIL_THRESHOLD} failures in a row (last: ${reason})`);
-    if (proxyPool.availableCount() === 0) logWarn('[proxies] every proxy is benched - calls go direct from this server until one recovers (X-Proxy: fallback)');
+    if (addressPool.availableCount() > 0) return;
+    logWarn(addressPool.lastResortDirect
+        ? '[proxies] every proxy is benched - calls go direct from this server until one recovers (X-Proxy: fallback)'
+        : '[addresses] every address is benched - the one whose bench ends first is tried for each call');
 }
 
 const useRoute = (route, via) => {
@@ -1042,29 +1141,44 @@ const useRoute = (route, via) => {
     return { route, via };
 };
 
-/** The route for the next upstream call: { route, via } where via is "direct", a proxy id, or "fallback". */
+let activeAddress = null; // pool mode: the address calls went through last, for the log line when that changes
+
+/** The route for the next upstream call: { route, via } where via is the address ("direct", a proxy id ...) or "fallback". */
 function chooseRoute({ exclude = null } = {}) {
-    if (PROXY_MODE === 'direct') return useRoute(directRoute, 'direct');
-    const skip = new Set(exclude ? [exclude.id] : []);
-    const now = Date.now();
-    for (const entry of proxyPool.entries) {
-        const route = routes.get(routeKeyFor(entry));
-        if (route && !hasLiveSession(route) && route.nextRefreshAt > now) skip.add(entry.id); // warmup cooling down after a failure
+    const skip = new Set(exclude ? [exclude] : []);
+    if (addressPool.rotating) {
+        const now = Date.now();
+        for (const slot of addressPool.slots) {
+            const route = slot.entry && routes.get(slot.entry.key);
+            if (route && !hasLiveSession(route) && route.nextRefreshAt > now) skip.add(slot.id); // warmup cooling down after a failure
+        }
     }
-    const entry = proxyPool.pick({ exclude: skip });
-    if (entry) return useRoute(routeFor(entry), entry.id);
-    if (proxyPool.availableCount() === 0) {
-        logEvery(60_000, 'fallback', logWarn, '[proxies] every proxy is benched - this call goes direct (X-Proxy: fallback)');
+    const slot = addressPool.pick({ exclude: skip });
+    if (slot) {
+        if (PROXY_MODE === 'pool' && addressPool.rotating && slot.entry.key !== activeAddress) {
+            if (activeAddress) log(`[addresses] calls now go through ${slot.entry.label}`);
+            activeAddress = slot.entry.key;
+        }
+        return useRoute(routeFor(slot.entry), slot.entry.label);
+    }
+    if (addressPool.lastResortDirect && addressPool.availableCount() === 0) {
+        logEvery(60_000, 'fallback', logWarn, '[proxies] every proxy is benched or resting - this call goes direct (X-Proxy: fallback)');
         return useRoute(directRoute, 'fallback');
     }
-    throw new HttpError(503, 'no proxy can take the call right now (their sessions are warming up or retrying)', {}, retryAfter(2000));
+    if (addressPool.allResting()) throw new AddressesRestingError(addressPool.nextAvailableInMs());
+    throw new HttpError(503, 'no address can take the call right now (their sessions are warming up or retrying)', {}, retryAfter(2000));
 }
 
-/** Another route than `current` for a retry, or null when there is none. */
+/**
+ * Another route than `current` for a retry, or null when there is none. A refused generated address was dropped: the
+ * fresh one of the same gateway or prefix counts as another address.
+ */
 function otherRoute(current) {
-    if (PROXY_MODE === 'direct' || !current.proxy) return null;
+    if (!addressPool.rotating || !current.address) return null;
+    const slot = addressPool.get(current.address.slotId);
     try {
-        return chooseRoute({ exclude: current.proxy });
+        const next = chooseRoute({ exclude: slot?.entry?.key === current.address.key ? slot.id : null });
+        return next.route === current ? null : next;
     } catch {
         return null;
     }
@@ -1104,11 +1218,12 @@ async function attempt(route, url, left, credentials, endpointKey, track, slot, 
     }
     const ms = Math.round(performance.now() - t0);
     telemetry.upstream(endpointKey, { status: r.status, error: r.error, timeout: r.timeout, ms });
+    reportAddress(route, !(r.error || r.timeout), r.error || 'timed out');
     if (Number.isFinite(r.status)) {
-        if (afterChallenge || !looksLikeChallenge(r)) recordAnswer(r, url);
+        // refused: this address now rests and the call may go again from another (runUpstream)
+        if (afterChallenge || !looksLikeChallenge(r)) r.refused = Boolean(recordAnswer(r, url, route)?.rotated);
         if (r.status >= 200 && r.status < 300) session.lastVerifiedAt = Date.now();
     }
-    reportProxy(route, !(r.error || r.timeout), r.error || 'timed out');
     return r;
 }
 
@@ -1135,14 +1250,18 @@ async function runUpstream(url, deadline, endpointKey, priority = false) {
             try {
                 if (left() < 1000) return { timeout: true }; // queued until (almost) the deadline: don't start a call that can't finish
                 let { route, via } = chooseRoute();
-                const call = async (credentials, preferAnotherRoute = false, afterChallenge = false) => {
-                    const switched = preferAnotherRoute ? otherRoute(route) : null;
-                    if (switched) ({ route, via } = switched);
+                // switchRoute: 'required' - from another address or not at all (null), 'preferred' - another one if there is one.
+                const call = async (credentials, { switchRoute = null, afterChallenge = false } = {}) => {
+                    if (switchRoute) {
+                        const switched = otherRoute(route);
+                        if (switched) ({ route, via } = switched);
+                        else if (switchRoute === 'required') return null;
+                    }
                     Object.assign(track, { route, via });
                     try {
                         return await attempt(route, url, left, credentials, endpointKey, track, slot, { afterChallenge });
                     } catch (err) {
-                        const next = err.routeFailure ? otherRoute(route) : null; // this proxy's session can't be built right now
+                        const next = err.routeFailure ? otherRoute(route) : null; // this address's session can't be built right now
                         if (!next) throw err;
                         ({ route, via } = next);
                         Object.assign(track, { route, via });
@@ -1154,12 +1273,23 @@ async function runUpstream(url, deadline, endpointKey, priority = false) {
                 if (challenged) {
                     log(`[api] challenge on API call via ${route.label} - rebuilding its session`);
                     await refreshRoute(route, 'challenge on API call').catch(() => {});
-                    r = await call('include', false, true); // challenge => the API wants the clearance cookie; a second one is a refusal
+                    // challenge => the API wants the clearance cookie; a second one is a refusal
+                    r = await call('include', { afterChallenge: true });
+                }
+                // Refused: that address rests (addresses.js) and the call goes again from the next one, while there is time.
+                for (let moves = 0; r.refused && moves < MAX_ADDRESS_MOVES && left() > ADDRESS_MOVE_MIN_MS; moves++) {
+                    const from = route.label;
+                    const again = await call(preferredCredentials, { switchRoute: 'required' });
+                    if (!again) break;
+                    log(`[addresses] ${url.pathname}: refused via ${from} - sent again via ${route.label}: `
+                        + `${again.timeout ? 'timed out' : again.error || `HTTP ${again.status}`}`);
+                    r = again;
                 }
                 if ((r.error || TRANSIENT_STATUS.has(r.status)) && left() > 3000) {
                     log(`[api] ${url.pathname}: transient failure via ${route.label} (${r.error || `HTTP ${r.status}`}) - retrying once`);
                     await sleep(400 + Math.random() * 400);
-                    r = await call(preferredCredentials, Boolean(r.error), challenged); // a connection error: retry on another proxy if there is one
+                    // a connection error: retry from another address if there is one
+                    r = await call(preferredCredentials, { switchRoute: r.error ? 'preferred' : null, afterChallenge: challenged });
                 }
                 return r;
             } finally {
@@ -1193,6 +1323,9 @@ function answerDetails(r) {
 async function fetchApi(url, deadline, endpointKey, priority = false) {
     const gate = backoff.check();
     if (gate.paused) throw new UpstreamPausedError(gate); // don't even take a page slot during a pause
+    if (addressPool.rotating && !addressPool.lastResortDirect && addressPool.allResting()) {
+        throw new AddressesRestingError(addressPool.nextAvailableInMs()); // the same, when every address was refused
+    }
     const admit = breakerAdmit();
     if (!admit.ok) {
         throw new HttpError(503, `upstream circuit open after repeated failures (last: ${breaker.lastError?.message}); `
@@ -1220,10 +1353,13 @@ async function fetchApi(url, deadline, endpointKey, priority = false) {
                 + 'see GET /api/observed for how the site itself calls the API');
         }
         if (r.status === 403 || r.status === 429) {
-            // Blocked. The backoff (session.js) has already closed the gate for every route - no breaker verdict.
+            // Blocked - no breaker verdict. Either the address that got it rests and no other could take the call in time
+            // (addresses.js), or the backoff (session.js) has closed the gate for every call.
             const after = backoff.check();
-            throw new HttpError(502, `upstream answered HTTP ${r.status} (${r.status === 429 ? 'rate limited' : 'forbidden'}) - upstream calls are backing off`,
-                { upstreamStatus: r.status, blocked: true, ...answerDetails(r) }, after.open ? {} : retryAfter(after.retryInMs));
+            const waitMs = r.refused ? addressPool.nextAvailableInMs() : after.open ? 0 : after.retryInMs;
+            throw new HttpError(502, `upstream answered HTTP ${r.status} (${r.status === 429 ? 'rate limited' : 'forbidden'}) via ${r.via} - `
+                + `${r.refused ? `that address rests${waitMs ? ', and so does every other one' : '; the next call goes from another address'}` : 'upstream calls are backing off'}`,
+            { upstreamStatus: r.status, blocked: true, ...answerDetails(r) }, waitMs ? retryAfter(waitMs) : {});
         }
         let json;
         try {
@@ -1445,9 +1581,32 @@ function sendEntry(res, entry, state) {
  * minutes in which nothing was missing.
  */
 function overallStatus() {
+    // Every address refused: lasting trouble, whatever is warm (a refusal of one address while another serves is none).
+    if (addressPool.rotating && !addressPool.lastResortDirect && addressPool.allResting()) return 'degraded';
     if (!hasLiveSession(primaryRoute())) return [...routes.values()].some((r) => r.refreshing) ? 'warming' : 'down';
-    const degraded = backoff.check().paused || (breaker.state === 'open' && breaker.opens > 1) || proxyPool.snapshot().fallbackToDirect;
+    const fallbackToDirect = addressPool.lastResortDirect && addressPool.availableCount() === 0;
+    const degraded = backoff.check().paused || (breaker.state === 'open' && breaker.opens > 1) || fallbackToDirect;
     return degraded ? 'degraded' : 'ready';
+}
+
+/** What /health and /metrics say about the addresses: counts, the one in use, the standby ones, the latest change. */
+function addressSummary() {
+    const s = addressPool.snapshot();
+    const wanted = wantedRoutes();
+    return {
+        mode: s.mode,
+        rotating: s.rotating,
+        total: s.total,
+        available: s.available,
+        resting: s.resting,
+        benched: s.benched,
+        inUse: PROXY_MODE === 'pool' || PROXY_MODE === 'direct' ? wanted[0]?.label ?? null : wanted.map((r) => r.label),
+        standby: PROXY_MODE === 'pool' ? wanted.slice(1).map((r) => ({ address: r.label, warm: hasLiveSession(r) })) : [],
+        nextBackInSec: s.nextBackInSec,
+        changes: addressChanges.count,
+        lastChange: addressChanges.last && { ...addressChanges.last, at: iso(addressChanges.last.at) },
+        relay: relay ? { connections: relay.sockets.size, failures: relay.stats.failures, lastError: relay.stats.lastError } : null,
+    };
 }
 
 /** What /session/status and /health/proxies show about one route's session. */
@@ -1495,7 +1654,7 @@ app.get('/health', (req, res) => {
     const primary = primaryRoute();
     const s = hasLiveSession(primary) ? primary.session : null;
     const clearance = clearanceInfo(primary.cookies, now);
-    const proxies = proxyPool.snapshot();
+    const proxies = addressPool.snapshot();
     res.json({
         status: overallStatus(),
         target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, parkUrl: parkingOff ? null : TARGET_PARK_URL, apiBase: TARGET_API_BASE },
@@ -1538,6 +1697,7 @@ app.get('/health', (req, res) => {
             pacing: { minIntervalMs: config.REQUEST_MIN_INTERVAL_MS, jitterMs: config.REQUEST_JITTER_MS, waiting: pacer.bucket.waiting },
             budget: budget.snapshot(),
         },
+        addresses: addressSummary(),
         proxies: {
             mode: proxies.mode, total: proxies.total, available: proxies.available, benched: proxies.benched,
             fallbackToDirect: proxies.fallbackToDirect,
@@ -1558,37 +1718,66 @@ app.get('/health', (req, res) => {
     });
 });
 
-// GET /health/proxies - every proxy's status, failures and bench state
-app.get('/health/proxies', (req, res) => {
-    const snapshot = proxyPool.snapshot();
+// GET /health/addresses (also /health/proxies) - every address: status, refusals and rest, failures and bench, its session
+app.get(['/health/addresses', '/health/proxies'], (req, res) => {
+    const snapshot = addressPool.snapshot();
+    const addresses = snapshot.addresses.map((a) => {
+        const route = routes.get(addressPool.get(a.id)?.entry?.key);
+        return { ...a, session: route ? sessionView(route) : null };
+    });
     res.json({
         ...snapshot,
-        file: config.PROXY_FILE,
-        proxies: snapshot.proxies.map((p) => ({ ...p, session: sessionView(routeFor(proxyPool.get(p.id))) })),
+        inUse: addressSummary().inUse,
+        file: addressPool.usesProxyFile ? config.PROXY_FILE : null,
+        relay: relay?.snapshot() ?? null,
+        addresses,
+        proxies: addresses.filter((a) => a.kind === 'proxy' || a.kind === 'gateway'),
         direct: { usedAsFallback: snapshot.fallbackToDirect, session: sessionView(directRoute) },
     });
 });
 
-// POST /health/proxies/<host:port>/unbench (or /all/unbench) - back into rotation now
-app.post('/health/proxies/:id/unbench', requireAdmin, (req, res) => {
-    const { id } = req.params;
-    const count = proxyPool.unbench(id);
-    if (!count) return res.status(404).json({ error: `no proxy ${id} - ids are host:port as listed at GET /health/proxies, or "all"` });
-    for (const entry of proxyPool.entries) {
-        if (id !== 'all' && entry.id !== id) continue;
-        const route = routeFor(entry);
+/** Puts an address (or "all") back into use now: no rest, no bench, its session may be built at once. */
+function unbenchAddress(id) {
+    const count = addressPool.unbench(id);
+    for (const slot of addressPool.slots) {
+        if (id !== 'all' && slot.id !== id) continue;
+        const route = slot.entry && routes.get(slot.entry.key);
+        if (!route) continue;
         route.nextRefreshAt = 0;
         route.refreshFailures = 0;
     }
-    log(`[proxies] ${id} unbenched by operator`);
-    res.json({ unbenched: count, ...proxyPool.snapshot() });
+    if (count) log(`[addresses] ${id} back in use (operator)`);
+    return count;
+}
+
+// POST /health/addresses/unbench?id=<id|all> (also /health/proxies/<host:port|all>/unbench) - end a rest or bench now
+app.post(['/health/addresses/unbench', '/health/proxies/:id/unbench'], requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? req.query.id ?? '');
+    const count = unbenchAddress(id);
+    if (!count) return res.status(404).json({ error: `no address ${id} - ids are as listed at GET /health/addresses, or "all"` });
+    res.json({ unbenched: count, ...addressPool.snapshot() });
+});
+
+// POST /health/addresses/rotate[?id=<id>] - move calls off an address now (default: the one in use): it rests for
+// ADDRESS_REST_MIN, or a gateway session / prefix address is replaced by a fresh one
+app.post('/health/addresses/rotate', requireAdmin, (req, res) => {
+    const id = String(req.query.id ?? primaryRoute().address?.slotId ?? '');
+    const out = addressPool.rotate(id);
+    if (!out) {
+        return res.status(409).json({ error: addressPool.rotating ? `no address ${id}` : 'there is only one address: nothing to change to (see ADDRESSES)' });
+    }
+    if (out.dropped) dropRoute(out.dropped, 'operator asked for a fresh address');
+    const next = addressPool.peek();
+    log(`[addresses] ${id}: ${out.restMs ? `rests ${fmtWait(out.restMs)}` : 'a fresh address next'} (operator) - calls move to `
+        + `${next ? next.entry?.label ?? next.id : 'no address: every one rests'}`);
+    res.json({ rotated: id, restSec: Math.round(out.restMs / 1000), ...addressPool.snapshot() });
 });
 
 // POST /health/proxies/reload - re-read proxies.txt without a restart
 app.post('/health/proxies/reload', requireAdmin, (req, res) => {
-    if (PROXY_MODE === 'direct') return res.status(409).json({ error: 'PROXY_MODE=direct: proxies.txt is not used' });
+    if (!addressPool.usesProxyFile) return res.status(409).json({ error: 'proxies.txt is not used (PROXY_MODE=direct, or ADDRESSES without "proxies")' });
     const result = loadProxyFile();
-    res.json({ added: result.added, removed: result.removed, changed: result.changed, errors: result.errors, ...proxyPool.snapshot() });
+    res.json({ added: result.added, removed: result.removed, changed: result.changed, errors: result.errors, ...addressPool.snapshot() });
 });
 
 // GET /session/status - Cloudflare clearance and session age of the route in use (and of every route)
@@ -1603,12 +1792,12 @@ app.get('/session/status', (req, res) => {
     });
 });
 
-// POST /session/refresh[?route=primary|all|direct|<host:port>][&resetBackoff=1] - rebuild sessions now
+// POST /session/refresh[?route=primary|all|direct|<address>][&resetBackoff=1] - rebuild sessions now
 app.post('/session/refresh', requireAdmin, async (req, res) => {
     const which = String(req.query.route || 'primary');
     const targets = which === 'primary' ? [primaryRoute()]
         : which === 'all' ? [...new Set([...wantedRoutes(), ...[...routes.values()].filter((r) => r.session)])]
-            : [routes.get(which === 'direct' ? 'direct' : `proxy:${which}`)].filter(Boolean);
+            : [routes.get(which) ?? routes.get(`proxy:${which}`) ?? [...routes.values()].find((r) => r.label === which)].filter(Boolean);
     if (!targets.length) return res.status(404).json({ error: `no route ${which}` });
     if (req.query.resetBackoff === '1') {
         backoff.reset();
@@ -1628,7 +1817,7 @@ app.post('/session/refresh', requireAdmin, async (req, res) => {
 
 // GET /metrics - per-endpoint counters, latency, 403/429 rate, pacing, backoff (JSON)
 app.get('/metrics', (req, res) => {
-    const proxies = proxyPool.snapshot();
+    const proxies = addressPool.snapshot();
     res.json({
         generatedAt: new Date().toISOString(),
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
@@ -1641,6 +1830,7 @@ app.get('/metrics', (req, res) => {
             entries: cache.entries.size, sizeMb: Number((cache.bytes / 1048576).toFixed(2)),
             hits: cache.hits, misses: cache.misses, coalesced: cache.coalesced, staleServed: cache.staleServed,
         },
+        addresses: addressSummary(),
         proxies: { mode: proxies.mode, total: proxies.total, available: proxies.available, benched: proxies.benched, fallbackToDirect: proxies.fallbackToDirect },
     });
 });
@@ -1766,12 +1956,25 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 // Startup / shutdown
 // ---------------------------------------------------------------------------
 
-async function warmProxies(skip) {
-    for (const entry of proxyPool.entries) {
-        const route = routeFor(entry);
-        if (route === skip || proxyPool.isBenched(entry)) continue;
+/** Warms the addresses in use (pool: the first and its standby ones; round-robin, random: every available one). */
+async function warmAddresses(skip) {
+    for (const route of wantedRoutes()) {
+        if (route === skip) continue;
         await getSession(route).catch(() => {}); // failures count toward benching
     }
+}
+
+/** One line on the addresses at startup: which, in what mode, and what a refusal does. */
+function describeAddresses() {
+    if (!addressPool.rotating) {
+        const only = addressPool.slots[0];
+        return `[addresses] every call goes from ${only?.kind === 'direct' || !only ? 'this server (direct)' : only.id}`
+            + ' - a refusal (403/429) pauses all calls (BLOCK_BACKOFF_STEPS_MS); list more ADDRESSES to change address instead';
+    }
+    const list = addressPool.slots.map((s) => s.id).join(', ') + (addressPool.lastResortDirect ? ', then direct as the last resort' : '');
+    return `[addresses] ${PROXY_MODE}: ${list}${relay ? ` (this server's own addresses through the relay on ${relay.url})` : ''} - `
+        + `a refused address rests ${fmtWait(config.ADDRESS_REST_MS)} (doubling up to ${fmtWait(config.ADDRESS_REST_MAX_MS)}) and the next takes over`
+        + `${PROXY_MODE === 'pool' && config.ADDRESS_STANDBY ? `; ${config.ADDRESS_STANDBY} kept warm behind the one in use` : ''}`;
 }
 
 // Express 5 passes listen errors (e.g. EADDRINUSE) to this callback instead of throwing.
@@ -1785,7 +1988,7 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`[target] sessions load ${TARGET_HOME_URL}${TARGET_PARK_URL ? `, then wait on ${TARGET_PARK_URL} (the site's own scripts stop)` : ''}; `
         + `/api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
     log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
-    log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
+    log('  GET /health   /health/addresses   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);
     for (const warning of config.warnings) logWarn(`[config] ${warning}`);
     if (!config.CACHE_SPORTS_PREFIX) log('[cache] no rule for the sports endpoint yet - set CACHE_SPORTS_PREFIX once node scripts/discover.js has found it');
@@ -1799,12 +2002,13 @@ server = app.listen(PORT, HOST, async (err) => {
     }
     log(`[session] pages load without ${SESSION_BLOCK_URLS.length ? `${SESSION_BLOCK_URLS.length} kinds of requests` : 'nothing blocked'}`
         + `${WARMUP_BLOCK_URLS.length ? `, and without ${WARMUP_BLOCK_URLS.length} more until parked (SESSION_BLOCK_URLS, WARMUP_BLOCK_URLS)` : ''}`);
+    log(describeAddresses());
     if (cookiesOnDisk) log(`[cookies] read ${relative(cookiesOnDisk.file)} (${cookiesOnDisk.routes.join(', ') || 'empty'})`);
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it
     await orphanSweep;
     const first = primaryRoute();
     getSession(first).catch((e) => logError('[startup] first session failed - the watchdog keeps retrying:', e.message));
-    if (PROXY_MODE !== 'direct' && config.PROXY_WARM_ON_START) warmProxies(first);
+    if (addressPool.rotating && config.PROXY_WARM_ON_START) warmAddresses(first);
     startWatchdog();
     cookieTimer = setInterval(() => saveCookies('periodic save').catch(() => {}), config.COOKIE_SAVE_INTERVAL_MS);
     cookieTimer.unref();
@@ -1821,5 +2025,6 @@ async function shutdown(reason, code = 0) {
         await withTimeout(saveCookies('shutdown'), 5_000, 'timed out').catch((e) => logError('[cookies] save on shutdown failed:', e.message));
     }
     await Promise.race([Promise.allSettled([...pool.browsers].map(closeBrowser)), sleep(15_000)]);
+    await relay?.close().catch(() => {});
     process.exit(code);
 }

@@ -1,21 +1,19 @@
-// Upstream proxy pool: which egress route each upstream call takes.
-//   PROXY_MODE=direct       no proxies - calls leave from this server (default)
-//   PROXY_MODE=pool         the first healthy proxy in proxies.txt order; the next takes over while it's benched
-//   PROXY_MODE=round-robin  healthy proxies in turn
-//   PROXY_MODE=random       a random healthy proxy for each call
-// A proxy that fails PROXY_FAIL_THRESHOLD times in a row (connection/proxy errors, timeouts) is benched
-// for PROXY_BENCH_MINUTES. HTTP answers from the site - including 403/429 - are not proxy failures:
-// blocks go to the block backoff (session.js), which pauses all routes alike instead of hopping IPs.
-import fs from 'node:fs';
+// proxies.txt: the proxies that ADDRESSES' "proxies" stands for (addresses.js) - one per line:
+//   http://user:pass@host:port                  a proxy (credentials optional)
+//   http://user-{session}:pass@host:port        a rotating gateway: each new session id is a new exit address, so a
+//                                               refused one is replaced by a fresh one (the provider's sticky-session
+//                                               syntax goes around {session}: user-session-{session}, user_session-...)
+// Blank lines and lines starting with # are ignored, a trailing "  # comment" is allowed. HTTP answers from the site -
+// 403/429 included - are not proxy failures: refusals rest the address that got them (addresses.js).
 
-export const PROXY_MODES = ['direct', 'pool', 'round-robin', 'random'];
-
-const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
+/** Where a gateway line takes its session id (letters and digits, which every provider's username syntax accepts). */
+export const SESSION_PLACEHOLDER = '{session}';
+const SAMPLE_SESSION = 's0';
 
 /**
- * Parses proxies.txt: one proxy per line as http://user:pass@host:port (credentials optional),
- * blank lines and lines starting with # ignored, a trailing "  # comment" allowed.
- * Returns { entries, errors } - invalid lines are reported, never fatal.
+ * Parses proxies.txt. Returns { entries, errors } - invalid lines are reported, never fatal. An entry is
+ * { id: 'host:port', line, kind: 'proxy' | 'gateway', server, username, password, template }: `template` is the line
+ * of a gateway ({session} where the session id goes; credentials() of addresses.js fills it), null for a proxy.
  */
 export function parseProxyList(text) {
     const entries = [];
@@ -29,9 +27,15 @@ export function parseProxyList(text) {
             errors.push({ line, message: 'missing http:// - expected http://user:pass@host:port' });
             return;
         }
+        const gateway = value.includes(SESSION_PLACEHOLDER);
+        const authority = value.slice(value.indexOf('://') + 3).split('/')[0];
+        if (authority.slice(authority.lastIndexOf('@') + 1).includes(SESSION_PLACEHOLDER)) {
+            errors.push({ line, message: '{session} goes in the username or password, not in the host or port' });
+            return;
+        }
         let url;
         try {
-            url = new URL(value);
+            url = new URL(value.replaceAll(SESSION_PLACEHOLDER, SAMPLE_SESSION));
         } catch {
             errors.push({ line, message: 'not a valid URL - expected http://user:pass@host:port' });
             return;
@@ -50,170 +54,18 @@ export function parseProxyList(text) {
         entries.push({
             id,
             line,
+            kind: gateway ? 'gateway' : 'proxy',
             server: `${url.protocol}//${url.hostname}:${port}`,
-            username: decodeURIComponent(url.username),
-            password: decodeURIComponent(url.password),
+            username: gateway ? '' : decodeURIComponent(url.username),
+            password: gateway ? '' : decodeURIComponent(url.password),
+            template: gateway ? value : null,
         });
     });
     return { entries, errors };
 }
 
-const newStats = () => ({
-    picks: 0, successes: 0, failures: 0, consecutiveFailures: 0, benchedUntil: 0, benchCount: 0,
-    lastError: null, lastErrorAt: 0, lastSuccessAt: 0, lastPickedAt: 0,
-});
-
-export class ProxyPool {
-    constructor({ mode = 'direct', benchMs = 10 * 60_000, failThreshold = 3, now = Date.now, random = Math.random } = {}) {
-        if (!PROXY_MODES.includes(mode)) throw new Error(`unknown PROXY_MODE ${mode}`);
-        this.mode = mode;
-        this.benchMs = benchMs;
-        this.failThreshold = failThreshold;
-        this.now = now;
-        this.random = random;
-        this.entries = [];
-        this.cursor = 0;
-    }
-
-    get size() {
-        return this.entries.length;
-    }
-
-    /** Replaces the list with proxies.txt contents, keeping the history of proxies that stay listed. */
-    load(text) {
-        const { entries, errors } = parseProxyList(text);
-        const previous = new Map(this.entries.map((e) => [e.id, e]));
-        const changed = [];
-        this.entries = entries.map((entry) => {
-            const old = previous.get(entry.id);
-            if (!old) return { ...entry, stats: newStats() };
-            if (old.server !== entry.server || old.username !== entry.username || old.password !== entry.password) changed.push(entry.id);
-            return { ...entry, stats: old.stats };
-        });
-        const listed = new Set(this.entries.map((e) => e.id));
-        this.cursor = 0;
-        return {
-            added: this.entries.filter((e) => !previous.has(e.id)).map((e) => e.id),
-            removed: [...previous.keys()].filter((id) => !listed.has(id)),
-            changed,
-            errors,
-        };
-    }
-
-    loadFile(file) {
-        return this.load(fs.readFileSync(file, 'utf8'));
-    }
-
-    get(id) {
-        return this.entries.find((e) => e.id === id) || null;
-    }
-
-    isBenched(entry) {
-        return entry.stats.benchedUntil > this.now();
-    }
-
-    availableCount() {
-        return this.entries.filter((e) => !this.isBenched(e)).length;
-    }
-
-    /** The proxy for the next call according to the mode, skipping benched ones and ids in `exclude`. */
-    pick({ exclude = new Set() } = {}) {
-        if (this.mode === 'direct') return null;
-        const candidates = this.entries.filter((e) => !this.isBenched(e) && !exclude.has(e.id));
-        if (!candidates.length) return null;
-        let chosen = candidates[0]; // pool: first healthy proxy in file order
-        if (this.mode === 'random') {
-            chosen = candidates[Math.floor(this.random() * candidates.length)];
-        } else if (this.mode === 'round-robin') {
-            const n = this.entries.length;
-            for (let i = 0; i < n; i++) {
-                const entry = this.entries[(this.cursor + i) % n];
-                if (candidates.includes(entry)) {
-                    chosen = entry;
-                    this.cursor = (this.cursor + i + 1) % n;
-                    break;
-                }
-            }
-        }
-        chosen.stats.picks++;
-        chosen.stats.lastPickedAt = this.now();
-        return chosen;
-    }
-
-    /** Outcome of one call or session warmup through `entry`. Returns true when this report benched it. */
-    report(entry, ok, reason = '') {
-        const current = this.get(entry.id);
-        if (!current) return false; // removed from proxies.txt meanwhile
-        const s = current.stats;
-        const now = this.now();
-        if (ok) {
-            s.successes++;
-            s.consecutiveFailures = 0;
-            s.benchedUntil = 0;
-            s.lastSuccessAt = now;
-            return false;
-        }
-        s.failures++;
-        s.consecutiveFailures++;
-        s.lastError = String(reason || 'failed').slice(0, 200);
-        s.lastErrorAt = now;
-        if (s.consecutiveFailures >= this.failThreshold && !(s.benchedUntil > now)) {
-            s.benchedUntil = now + this.benchMs;
-            s.benchCount++;
-            return true;
-        }
-        return false;
-    }
-
-    /** Puts a benched proxy (or "all") back into rotation now. Returns how many matched. */
-    unbench(id) {
-        const targets = id === 'all' ? this.entries : this.entries.filter((e) => e.id === id);
-        for (const entry of targets) {
-            entry.stats.benchedUntil = 0;
-            entry.stats.consecutiveFailures = 0;
-        }
-        return targets.length;
-    }
-
-    statusOf(entry) {
-        if (this.isBenched(entry)) return 'benched';
-        if (entry.stats.consecutiveFailures >= this.failThreshold) return 'probation'; // bench over, next call decides
-        if (entry.stats.consecutiveFailures > 0) return 'failing';
-        return 'healthy';
-    }
-
-    snapshot() {
-        const now = this.now();
-        const proxies = this.entries.map((entry) => {
-            const s = entry.stats;
-            const benched = s.benchedUntil > now;
-            return {
-                id: entry.id,
-                status: this.statusOf(entry),
-                credentials: Boolean(entry.username),
-                consecutiveFailures: s.consecutiveFailures,
-                failures: s.failures,
-                successes: s.successes,
-                picks: s.picks,
-                benchCount: s.benchCount,
-                benchedUntil: benched ? iso(s.benchedUntil) : null,
-                benchedForSec: benched ? Math.ceil((s.benchedUntil - now) / 1000) : 0,
-                lastError: s.lastError,
-                lastErrorAt: iso(s.lastErrorAt),
-                lastSuccessAt: iso(s.lastSuccessAt),
-                lastPickedAt: iso(s.lastPickedAt),
-            };
-        });
-        const available = proxies.filter((p) => p.status !== 'benched').length;
-        return {
-            mode: this.mode,
-            total: proxies.length,
-            available,
-            benched: proxies.length - available,
-            fallbackToDirect: this.mode !== 'direct' && available === 0,
-            failThreshold: this.failThreshold,
-            benchMinutes: this.benchMs / 60_000,
-            proxies,
-        };
-    }
+/** The username and password of a gateway line (`template`) for one session id. */
+export function sessionCredentials(template, session) {
+    const url = new URL(template.replaceAll(SESSION_PLACEHOLDER, session));
+    return { username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) };
 }

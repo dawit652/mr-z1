@@ -5,6 +5,7 @@ import '../load-env.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wildcardMatch } from '../target.js';
+import { parseAddresses } from '../addresses.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const CONFIG_ERROR_EXIT = 78;
@@ -170,6 +171,31 @@ export function loadConfig(env = process.env) {
         throw new ConfigError(`CACHE_SPORTS_PREFIX=${CACHE_SPORTS_PREFIX} is invalid: expected the start of an endpoint path, `
             + 'e.g. /api/sports/ (without the ?query - rules ignore it)');
     }
+    // Addresses (addresses.js). With ADDRESSES the mode defaults to pool; without it, PROXY_MODE=direct is this server
+    // alone and the other modes use proxies.txt with this server as the last resort, as before ADDRESSES existed.
+    let ADDRESSES;
+    let PROXY_MODE;
+    const addressList = raw('ADDRESSES');
+    if (addressList !== undefined) {
+        try {
+            ADDRESSES = parseAddresses(addressList);
+        } catch (err) {
+            throw new ConfigError(`ADDRESSES=${addressList} is invalid: ${err.message}`);
+        }
+        PROXY_MODE = oneOf('PROXY_MODE', PROXY_MODES, 'pool');
+        if (PROXY_MODE === 'direct') {
+            throw new ConfigError('PROXY_MODE=direct sends every call from this server alone, so ADDRESSES would be ignored - '
+                + 'remove PROXY_MODE (with ADDRESSES the mode is pool) or set pool, round-robin or random');
+        }
+    } else {
+        PROXY_MODE = oneOf('PROXY_MODE', PROXY_MODES, 'direct');
+        ADDRESSES = PROXY_MODE === 'direct' ? parseAddresses('direct') : parseAddresses('proxies');
+    }
+    const ADDRESS_REST_MS = number('ADDRESS_REST_MIN', 25, { min: 0, above: true }) * 60_000;
+    const ADDRESS_REST_MAX_MS = number('ADDRESS_REST_MAX_MIN', Math.max(240, ADDRESS_REST_MS / 60_000), { min: 0, above: true }) * 60_000;
+    if (ADDRESS_REST_MAX_MS < ADDRESS_REST_MS) {
+        throw new ConfigError(`ADDRESS_REST_MAX_MIN=${ADDRESS_REST_MAX_MS / 60_000} is invalid: it must be at least ADDRESS_REST_MIN=${ADDRESS_REST_MS / 60_000}`);
+    }
 
     return Object.freeze({
         // Server
@@ -219,8 +245,18 @@ export function loadConfig(env = process.env) {
         BLOCK_WARN_PCT: number('BLOCK_WARN_PCT', 5, { min: 0 }),
         BLOCK_WARN_WINDOW_MS: number('BLOCK_WARN_WINDOW_MIN', 5, { min: 0, above: true }) * 60_000,
         BLOCK_WARN_MIN_SAMPLES: number('BLOCK_WARN_MIN_SAMPLES', 20, { min: 1, integer: true }),
-        // Proxy pool (proxy-pool.js)
-        PROXY_MODE: oneOf('PROXY_MODE', PROXY_MODES, 'direct'),
+        // Addresses (addresses.js) and proxies.txt (proxy-pool.js)
+        PROXY_MODE,
+        ADDRESSES,
+        ADDRESS_LAST_RESORT_DIRECT: addressList === undefined && PROXY_MODE !== 'direct', // proxies.txt, then this server
+        // A refused address rests this long, doubling while it is refused again on its return (narobet.bet's bans lasted
+        // 15-25 min, 11 Dec 2026); a Retry-After that asks for longer is honoured.
+        ADDRESS_REST_MS,
+        ADDRESS_REST_MAX_MS,
+        // Addresses kept warm behind the one in use (pool mode), so a change of address needs no warmup first.
+        ADDRESS_STANDBY: number('ADDRESS_STANDBY', 1, { min: 0, integer: true }),
+        // Fresh addresses a generated address (gateway session, prefix) may try in a row before it rests too.
+        ADDRESS_FRESH_TRIES: number('ADDRESS_FRESH_TRIES', 3, { min: 1, integer: true }),
         PROXY_FILE: file('PROXY_FILE', 'proxies.txt'),
         PROXY_BENCH_MS: number('PROXY_BENCH_MINUTES', 10, { min: 0, above: true }) * 60_000,
         PROXY_FAIL_THRESHOLD: number('PROXY_FAIL_THRESHOLD', 3, { min: 1, integer: true }),

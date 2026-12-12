@@ -150,41 +150,92 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 
 | Endpoint | What it tells you / does |
 |---|---|
-| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, or proxies all benched), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
-| `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker |
+| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: every address refused and resting, the 10-minute pause after refusals in a row, the circuit opening a second time, or proxies all benched), `warming`, `down`. A refusal while another address takes over, or a single 403/429 with one address (gate closed 1-3 min, cached data served meanwhile), stays `ready` - see `addresses` and `upstream.backoff` |
+| `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker, addresses |
 | `GET /session/status` | Cloudflare clearance present / expiry, last verified, session age, backoff state |
-| `GET /health/proxies` | Every proxy: status, failures, bench time left, its session |
-| `POST /health/proxies/<host:port>/unbench` | Put a benched proxy back into rotation (`all` for every one) |
+| `GET /health/addresses` | Every address: status (`healthy`, `resting` after a refusal, `benched` after connection failures), refusals and what the site said, rest time left, its session (also at `/health/proxies`) |
+| `POST /health/addresses/rotate[?id=<id>]` | Move calls off an address now (default: the one in use): it rests, or a gateway session / prefix address is replaced |
+| `POST /health/addresses/unbench?id=<id>` | End an address's rest or bench now (`all` for every one; also `/health/proxies/<host:port>/unbench`) |
 | `POST /health/proxies/reload` | Re-read `proxies.txt` without a restart |
 | `POST /session/refresh` | Rebuild the session now (see below) |
 
 `POST` endpoints change state, so they need the header `X-Proxy-Admin: 1`. Without it they answer
 `403` - which also stops a web page open on the server from triggering them.
 
-## Proxy modes
+## Addresses: automatic change of address
 
-Set `PROXY_MODE` in `proxy.env` and restart:
+narobet.bet bans the address calls come from - for 15-25 minutes, with a plain `403 Forbidden` page -
+after too many calls (11 Dec 2026). With one address that is an outage: every call waits (see "How
+403 / 429 are handled"). With more than one, it is not: the refused address **rests** and the next one
+takes over at once, within the same call. `ADDRESSES` in `proxy.env` lists them in order of preference:
 
-- `direct` (default): calls leave from this server; `proxies.txt` is not read.
-- `pool`: the first healthy proxy in `proxies.txt` carries everything; the next one takes over while it is benched.
-- `round-robin`: healthy proxies take turns.
-- `random`: a random healthy proxy for each call.
+| Item | The calls come from |
+|---|---|
+| `direct` | this server, as its network routes it (Chrome's own connection - IPv6 first when the server has it) |
+| `ipv4`, `ipv6` | this server over IPv4 only / IPv6 only |
+| `2a02:c207:1:2::10`, `203.0.113.7` | this server, from that address - an extra address on its network interface |
+| `2a02:c207:1:2::/64` | this server, from a fresh random address of that prefix each time one is needed (the prefix must reach the server, below) |
+| `proxies` | every line of `proxies.txt`: proxies, and rotating gateways - a line with `{session}`, where each new session id is a new exit address (`proxies.example.txt`) |
 
-Each proxy gets its own browser session and cookies (a Cloudflare clearance only works from the IP
-that earned it). A proxy is **benched** after `PROXY_FAIL_THRESHOLD` (3) failures in a row -
-connection or proxy errors, timeouts - for `PROXY_BENCH_MINUTES` (10). After that it gets one more
-call; success puts it back, failure benches it again. When every proxy is benched, calls go
-**direct** from this server and responses carry `X-Proxy: fallback` (otherwise `X-Proxy` names the
-proxy used). `/health` shows `degraded` while that lasts.
+```ini
+ADDRESSES=ipv6,ipv4,proxies
+```
 
-403 and 429 answers are **not** proxy failures and never switch proxy: they mean the site is
-pushing back, and every route backs off together (below).
+- A refused address (a 403/429 that is not a Cloudflare challenge) rests for `ADDRESS_REST_MIN` (25),
+  doubling each time it is refused again when it comes back, up to `ADDRESS_REST_MAX_MIN` (240); a
+  `Retry-After` that asks for longer is honoured. A 2xx answer ends its run of refusals.
+- A generated address (a gateway session, a prefix address) is dropped instead and a fresh one takes
+  its place. When `ADDRESS_FRESH_TRIES` (3) fresh ones in a row are refused - the site refuses the whole
+  range - it rests like any other address.
+- `PROXY_MODE` says how calls spread: `pool` (the default with `ADDRESSES`) - the first available
+  address carries every call and an earlier one takes over again once its rest is over; `round-robin` -
+  they take turns; `random`.
+- `ADDRESS_STANDBY` (1) addresses behind the one in use keep a warm session, so a change of address
+  costs no page load: the call that was refused is answered from the next address in well under a second.
+- The **call budget** (`UPSTREAM_MAX_CALLS` per `UPSTREAM_WINDOW_MIN`) stays one for all addresses:
+  changing address never means more calls to the site, only that a ban is no longer an outage.
+- `/health` stays `ready` while an address takes over; it says `degraded` only when every address
+  rests (cached data is served meanwhile, as during a pause). Each change is logged:
+  `WARN [addresses] direct refused (403, /api/sports/fixtures: text/html, "403 Forbidden") - it rests 25 min; calls move to 2a02:...`,
+  and when none is left: `CRITICAL [addresses] every address is resting after refusals ...`.
+- Every address has its own browser session and cookies (a Cloudflare clearance only works from the IP
+  that earned it). This server's own addresses other than `direct` go through a small relay inside the
+  proxy on `127.0.0.1` (Chrome cannot choose the address it sends from); `/health/addresses` shows it.
+
+Without `ADDRESSES`, `PROXY_MODE=direct` (the default) is this server alone, and `pool`, `round-robin`
+or `random` use `proxies.txt` with this server as the last resort (`X-Proxy: fallback`), as before.
+
+**Which addresses this server has.** At the server prompt:
+
+```bash
+ip -6 addr show scope global
+curl -6 -s -o /dev/null -w 'ipv6 %{http_code}\n' https://narobet.bet/robots.txt
+curl -4 -s -o /dev/null -w 'ipv4 %{http_code}\n' https://narobet.bet/robots.txt
+```
+
+Two `200`s: `ADDRESSES=ipv6,ipv4` gives two addresses at no cost. More from the server's IPv6 block
+(a VPS usually comes with a /64): add a few addresses of it to the interface and list them - for example
+`ip -6 addr add 2a02:c207:1:2::10/64 dev eth0` (lost at reboot: put them in the server's netplan file to
+keep them), then `curl -6 --interface 2a02:c207:1:2::10 -s -o /dev/null -w '%{http_code}\n' https://narobet.bet/robots.txt`
+must answer `200`. A whole prefix (`2a02:c207:1:2::/64`) needs it routed to the server
+(`sysctl -w net.ipv6.ip_nonlocal_bind=1` and `ip -6 route add local 2a02:c207:1:2::/64 dev lo`) - and,
+where the provider only puts the /64 on the link, an NDP proxy such as `ndppd` answering for it; test
+with a random address of it as above. If the site bans a whole /64 at once, the addresses of one prefix
+go down together, and only IPv4, IPv6 and proxies are really different addresses.
+
+An address whose connections fail (proxy down, no route) is **benched** after `PROXY_FAIL_THRESHOLD` (3)
+failures in a row for `PROXY_BENCH_MINUTES` (10), and gets one more try afterwards. Benching only steers
+calls to addresses that work: when every address is benched, the one whose bench ends first is still
+tried (with `proxies.txt` alone, this server is the last resort instead).
 
 ## How to add a proxy
 
 1. Add a line to `proxies.txt` (format in `proxies.example.txt`):
    `http://user:password@host:port` - http or https only, special characters in the password URL-encoded.
-2. First time: set `PROXY_MODE=pool` (or `round-robin` / `random`) in `proxy.env` and restart the service.
+   For a provider's rotating gateway, put `{session}` where its sticky-session id goes, e.g.
+   `http://customer-USER-sessid-{session}:PASSWORD@gate.provider.example:7777`.
+2. First time: add `proxies` to `ADDRESSES` (e.g. `ADDRESSES=ipv6,ipv4,proxies`) - or set `PROXY_MODE=pool`
+   (or `round-robin` / `random`) for proxies alone - in `proxy.env`, and restart the service.
    Later additions don't need a restart:
 
    ```bash
@@ -322,6 +373,10 @@ warmup cost: requests sent, how many were API calls, how many were blocked.
 
 ## How 403 / 429 are handled
 
+With more than one address, a 403 or 429 rests the address that got it and the next one takes over
+(see "Addresses" above); what follows applies when there is only one - and to `direct` as the last
+resort behind `proxies.txt`.
+
 Every upstream 403 or 429 closes the gate for **all** upstream calls: 1 minute after the first,
 3 minutes after the second in a row, then a 10-minute pause with a `CRITICAL` log from the third on
 (`BLOCK_BACKOFF_STEPS_MS`, `BLOCK_PAUSE_MS`). A `Retry-After` in the answer makes a wait longer when
@@ -348,7 +403,8 @@ the traffic then was the session page's own polling, which parking (`TARGET_PARK
 ```bash
 npm run test:unit       # the modules on their own (node --test), a few seconds
 node test.js --mock     # everything against a fake narobet.bet on 127.0.0.1:9911, no live network calls
-                        # (~4 min; also ports 18300-18325 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
+                        # (~5 min; also ports 18300-18327 - MOCK_SITE_PORT / MOCK_PORT_BASE move them;
+                        # MOCK_ONLY=mockAddressRotation runs one scenario)
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
 node test.js            # against the running proxy and the live site (about 30 extra upstream calls; the
                         # pacing checks skip themselves while UPSTREAM_MAX_CALLS is under 40)

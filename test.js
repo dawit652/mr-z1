@@ -600,6 +600,126 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     proxy.kill();
 }
 
+/** Polls `probe` (async, truthy when done) every 250ms for up to `maxMs`; resolves with its last value. */
+async function until(probe, maxMs) {
+    const giveUpAt = Date.now() + maxMs;
+    for (;;) {
+        const value = await probe();
+        if (value || Date.now() > giveUpAt) return value;
+        await sleep(250);
+    }
+}
+
+async function mockAddressRotation({ upstream, launch, ports }) {
+    console.log('\n===== mock: automatic change of address (ADDRESSES: this server, a local address, a prefix) =====');
+    const restMs = 20_000;
+    const prefix = '127.0.2.0/24';
+    const proxy = launch('addresses', ports.instances[5], {
+        // A name, because Chrome never sends 127.0.0.1 through a proxy (the relay is one); the relay applies the MAP rule too.
+        TARGET_ORIGIN: `http://narobet.test:${ports.site}`, TARGET_HOME_PATH: '/home', CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX,
+        CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP narobet.test 127.0.0.1',
+        ADDRESSES: `direct,127.0.0.2,${prefix}`, ADDRESS_REST_MIN: String(restMs / 60_000), ADDRESS_FRESH_TRIES: '2',
+        REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', WATCHDOG_INTERVAL_MS: '1000', CACHE_TTL_SCALE: '0.001', PAUSE_STALE_MAX_MIN: '60',
+    });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
+    note(`a refused address rests ${restMs / 1000}s here (ADDRESS_REST_MIN, 25 min by default)`);
+    const standbyWarm = await until(async () => (await c.json('/health')).addresses?.standby?.[0]?.warm, 30_000);
+    const h0 = await c.json('/health');
+    check(h0.addresses?.inUse === 'direct' && h0.addresses.standby?.[0]?.address === '127.0.0.2' && standbyWarm && h0.addresses.rotating,
+        `in use: ${h0.addresses?.inUse}; standby ${h0.addresses?.standby?.[0]?.address} warm: ${standbyWarm}`);
+    const first = await c.api('/api/plain/?addr=1');
+    check(first.status === 200 && first.proxy === 'direct' && upstream.state.lastFrom === '127.0.0.1',
+        `a call goes from this server: ${first.status} via ${first.proxy}, the site saw ${upstream.state.lastFrom}`);
+
+    section("the site bans this server's address: the next address takes over within the same call");
+    upstream.ban('127.0.0.1');
+    const moved = await c.api('/api/plain/?addr=2');
+    check(moved.status === 200 && moved.proxy === '127.0.0.2' && upstream.state.lastFrom === '127.0.0.2' && upstream.refused('127.0.0.1') >= 1,
+        `refused from 127.0.0.1, answered from ${upstream.state.lastFrom}: ${moved.status} via ${moved.proxy} in ${moved.ms}ms`);
+    const h1 = await c.json('/health');
+    check(h1.status === 'ready' && h1.addresses.inUse === '127.0.0.2' && h1.addresses.resting === 1 && h1.addresses.lastChange?.from === 'direct',
+        `/health: ${h1.status}, in use ${h1.addresses.inUse}, ${h1.addresses.resting} resting - one refused address is no outage`);
+    check(/WARN \[addresses\] direct refused \(403, \/api\/plain\/: text\/html, "403 Forbidden"\) - it rests 20s; calls move to 127\.0\.0\.2/.test(proxy.log())
+        && /\[addresses\] \/api\/plain\/: refused via direct - sent again via 127\.0\.0\.2: HTTP 200/.test(proxy.log()),
+    'the change is logged with what the site answered');
+    const list = await c.json('/health/addresses');
+    const byId = (id) => list.addresses.find((a) => a.id === id);
+    check(byId('direct')?.status === 'resting' && byId('direct').restingForSec > 0 && byId('direct').lastRefusal?.status === 403
+        && byId('127.0.0.2')?.status === 'healthy' && byId('127.0.0.2').session?.warm && list.relay?.logins >= 2,
+    `/health/addresses: direct ${byId('direct')?.status} for ${byId('direct')?.restingForSec}s, 127.0.0.2 ${byId('127.0.0.2')?.status} and warm`);
+    const cached = await c.api(MOCK_CACHE_ENDPOINT, '&fresh=1');
+    check(cached.status === 200 && cached.proxy === '127.0.0.2', `the fixture list read from the new address (${cached.status})`);
+
+    section(`a prefix (${prefix}): a fresh random address after each refusal; when every address is refused, cached data stands in`);
+    upstream.ban('127.0.0.2', '127.0.2.');
+    const refused = await c.api('/api/plain/?addr=3');
+    check([502, 503].includes(refused.status), `every address refused within the call -> ${refused.status} (${refused.body?.error ?? ''})`);
+    const fresh = await until(async () => (await c.json('/health/addresses')).addresses.find((a) => a.id === prefix)?.status === 'resting', 20_000);
+    const prefixInfo = (await c.json('/health/addresses')).addresses.find((a) => a.id === prefix);
+    const prefixRefusals = Object.keys(upstream.state.refused).filter((a) => a.startsWith('127.0.2.'));
+    check(fresh && prefixInfo?.freshAddresses >= 2 && prefixRefusals.length >= 2,
+        `${prefix} rests after ${prefixInfo?.freshAddresses} fresh addresses were refused (${prefixRefusals.join(', ')})`);
+    const allResting = await c.json('/health');
+    check(allResting.status === 'degraded' && allResting.addresses.available === 0, `/health while every address rests: ${allResting.status}`);
+    const before = upstream.hits('/api/plain/?addr=4');
+    const none = await c.api('/api/plain/?addr=4');
+    check(none.status === 503 && Number(none.retryAfter) > 0 && none.ms < 1000 && upstream.hits('/api/plain/?addr=4') === before,
+        `nothing cached -> ${none.status} with Retry-After ${none.retryAfter}s in ${none.ms}ms, nothing sent`);
+    const stale = await c.api(MOCK_CACHE_ENDPOINT);
+    check(stale.status === 200 && stale.cache === 'STALE' && /every address was refused/.test(stale.staleReason ?? ''),
+        `cached list -> ${stale.cache} ("${stale.staleReason}")`);
+    check(/CRITICAL \[addresses\] every address is resting after refusals/.test(proxy.log()), 'CRITICAL log written');
+
+    section('the bans end: after its rest the preferred address carries the calls again');
+    upstream.unban();
+    const back = await until(async () => (await c.json('/health')).addresses?.available === 3, restMs * 3);
+    const again = await c.api('/api/plain/?addr=5');
+    check(back && again.status === 200 && again.proxy === 'direct' && upstream.state.lastFrom === '127.0.0.1',
+        `every address back; a call -> ${again.status} via ${again.proxy}`);
+    check((await c.json('/health')).status === 'ready', '/health ready again');
+
+    section('operator: POST /health/addresses/rotate moves calls off the address in use');
+    const denied = await c.post('/health/addresses/rotate', { admin: false });
+    check(denied.status === 403, `without X-Proxy-Admin -> ${denied.status}`);
+    const rotated = await c.post('/health/addresses/rotate');
+    const afterRotate = await c.api('/api/plain/?addr=6');
+    check(rotated.status === 200 && rotated.body.rotated === 'direct' && afterRotate.status === 200 && afterRotate.proxy === '127.0.0.2',
+        `rotate -> ${rotated.status} (${rotated.body.rotated} rests ${rotated.body.restSec}s); next call via ${afterRotate.proxy}`);
+    const unbenched = await c.post(`/health/addresses/unbench?id=direct`);
+    const home = await c.api('/api/plain/?addr=7');
+    check(unbenched.status === 200 && home.proxy === 'direct', `unbench?id=direct -> ${unbenched.status}; next call via ${home.proxy}`);
+    proxy.kill();
+}
+
+async function mockRotatingGateway({ upstream, launch, ports, tmp }) {
+    console.log('\n===== mock: a rotating proxy gateway (proxies.txt line with {session}) =====');
+    const gateway = `127.0.0.1:${ports.gateway}`;
+    const proxyFile = path.join(tmp, 'gateway-proxies.txt');
+    fs.writeFileSync(proxyFile, `# a provider's sticky sessions\nhttp://user-{session}:pass@${gateway}\n`);
+    const proxy = launch('gateway', ports.instances[6], {
+        TARGET_ORIGIN: `http://narobet.test:${ports.site}`, TARGET_HOME_PATH: '/home', CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX,
+        CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP narobet.test 127.0.0.1',
+        ADDRESSES: 'proxies', PROXY_FILE: proxyFile, ADDRESS_REST_MIN: String(6_000 / 60_000), ADDRESS_FRESH_TRIES: '3',
+        REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', WATCHDOG_INTERVAL_MS: '1000',
+    });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up through the gateway')) return proxy.kill();
+    const one = await c.api('/api/plain/?gw=1');
+    const firstExit = upstream.state.lastFrom;
+    check(one.status === 200 && one.proxy?.startsWith(`${gateway}#`) && firstExit?.startsWith('127.0.1.'),
+        `${one.status} via ${one.proxy}, the site saw ${firstExit}`);
+    upstream.ban(firstExit);
+    const two = await c.api('/api/plain/?gw=2');
+    check(two.status === 200 && two.proxy !== one.proxy && upstream.state.lastFrom !== firstExit && upstream.state.lastFrom?.startsWith('127.0.1.'),
+        `that exit banned: a fresh session answers -> ${two.status} via ${two.proxy} from ${upstream.state.lastFrom}`);
+    check(new RegExp(`\\[addresses\\] ${one.proxy.replace(/[.#]/g, '\\$&')} refused .* - a fresh address of ${gateway.replace(/\./g, '\\.')} takes over`).test(proxy.log()),
+        'logged: a fresh address takes over');
+    const saved = fs.existsSync(path.join(proxy.stateDir ?? '', 'cookies.json')) ? JSON.parse(fs.readFileSync(path.join(proxy.stateDir, 'cookies.json'), 'utf8')) : { routes: {} };
+    check(!Object.keys(saved.routes ?? {}).some((key) => key.includes('#')), 'cookies of gateway sessions are never saved');
+    proxy.kill();
+}
+
 async function mockPersistence({ upstream, launch, direct, ports, tmp }) {
     console.log('\n===== mock: cookies and clearance across restarts =====');
     const stateDir = path.join(tmp, 'persist');
@@ -691,15 +811,15 @@ async function runMock() {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-z1-test-'));
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
-        site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
-        instances: [base + 21, base + 22, base + 23, base + 24, base + 25],
+        site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13], gateway: base + 14,
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27],
     };
     console.log(`Mock run: fake narobet.bet on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
-        + `proxy instances :${ports.instances.join(', :')}`);
+        + `gateway :${ports.gateway}, proxy instances :${ports.instances.join(', :')}`);
     console.log(`Logs and state: ${tmp}`);
     let upstream;
     try {
-        upstream = await startMockUpstream({ sitePort: ports.site, apiPort: ports.api, proxyPorts: ports.proxies });
+        upstream = await startMockUpstream({ sitePort: ports.site, apiPort: ports.api, proxyPorts: ports.proxies, gatewayPort: ports.gateway });
     } catch (err) {
         fs.rmSync(tmp, { recursive: true, force: true });
         throw new Error(`${err.message} - choose other ports with MOCK_SITE_PORT / MOCK_PORT_BASE`);
@@ -707,15 +827,19 @@ async function runMock() {
     const started = [];
     const launch = (name, port, env, opts = {}) => {
         // The checks make far more upstream calls than the default call budget allows: off unless a scenario sets it.
-        const proc = startProcess({ root: ROOT, port, env: { STATE_DIR: path.join(tmp, name), UPSTREAM_MAX_CALLS: '0', ...env }, logFile: path.join(tmp, `${name}.log`), ...opts });
+        const stateDir = path.join(tmp, name);
+        const proc = startProcess({ root: ROOT, port, env: { STATE_DIR: stateDir, UPSTREAM_MAX_CALLS: '0', ...env }, logFile: path.join(tmp, `${name}.log`), ...opts });
         started.push(proc);
-        return proc;
+        return Object.assign(proc, { stateDir: env.STATE_DIR ?? stateDir });
     };
     const siteOrigin = `http://127.0.0.1:${ports.site}`;
     const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: '/home', CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}/home` };
     const scenarios = DISCOVER ? [mockDiscovery]
-        : [mockBasicsAndPacing, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery];
+        : [mockBasicsAndPacing, mockCrossOriginApi, mockBackoff, mockProxyPool, mockAddressRotation, mockRotatingGateway, mockPersistence, mockDiscovery];
+    // MOCK_ONLY=mockAddressRotation,mockBackoff runs just those scenarios (while working on one).
+    const only = (process.env.MOCK_ONLY || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (only.length) scenarios.splice(0, scenarios.length, ...scenarios.filter((s) => only.includes(s.name)));
     try {
         for (const scenario of scenarios) {
             try {
@@ -725,6 +849,7 @@ async function runMock() {
             }
             upstream.setApiMode('ok');
             upstream.setPageMode('ok');
+            upstream.unban();
             upstream.state.proxies.forEach((_, i) => upstream.setProxyMode(i, 'ok'));
         }
     } finally {

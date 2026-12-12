@@ -149,3 +149,32 @@ test('CHROME_EXTRA_ARGS splits before each --, keeping values with spaces', () =
     const c = loadConfig({ CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP a.test 127.0.0.1,MAP b.test 127.0.0.1 --lang=en' });
     assert.deepEqual(c.CHROME_EXTRA_ARGS, ['--host-resolver-rules=MAP a.test 127.0.0.1,MAP b.test 127.0.0.1', '--lang=en']);
 });
+
+test('addresses: ADDRESSES means pool mode; without it PROXY_MODE decides, as before', () => {
+    const plain = loadConfig({});
+    assert.deepEqual(plain.ADDRESSES.map((a) => a.id), ['direct']);
+    assert.equal(plain.ADDRESS_LAST_RESORT_DIRECT, false);
+    assert.deepEqual([plain.ADDRESS_REST_MS, plain.ADDRESS_REST_MAX_MS, plain.ADDRESS_STANDBY, plain.ADDRESS_FRESH_TRIES],
+        [25 * 60_000, 240 * 60_000, 1, 3]);
+    const legacy = loadConfig({ PROXY_MODE: 'round-robin' });
+    assert.deepEqual(legacy.ADDRESSES.map((a) => a.id), ['proxies']);
+    assert.equal(legacy.ADDRESS_LAST_RESORT_DIRECT, true); // proxies.txt, then this server
+    const listed = loadConfig({ ADDRESSES: 'direct, ipv4, proxies' });
+    assert.equal(listed.PROXY_MODE, 'pool');
+    assert.deepEqual(listed.ADDRESSES.map((a) => a.id), ['direct', 'ipv4', 'proxies']);
+    assert.equal(listed.ADDRESS_LAST_RESORT_DIRECT, false);
+    assert.equal(loadConfig({ ADDRESSES: 'direct,ipv6', PROXY_MODE: 'Random' }).PROXY_MODE, 'random');
+    assert.equal(loadConfig({ ADDRESS_REST_MIN: '300' }).ADDRESS_REST_MAX_MS, 300 * 60_000); // the cap follows a longer rest
+});
+
+test('addresses: what stops startup', () => {
+    for (const [env, why] of [
+        [{ ADDRESSES: 'direct,nowhere' }, /ADDRESSES=direct,nowhere is invalid: "nowhere" is not an address/],
+        [{ ADDRESSES: 'direct,ipv4', PROXY_MODE: 'direct' }, /PROXY_MODE=direct .*ADDRESSES would be ignored/],
+        [{ ADDRESS_REST_MIN: '30', ADDRESS_REST_MAX_MIN: '10' }, /ADDRESS_REST_MAX_MIN=10 is invalid/],
+        [{ ADDRESS_STANDBY: '-1' }, /ADDRESS_STANDBY/],
+        [{ ADDRESS_FRESH_TRIES: '0' }, /ADDRESS_FRESH_TRIES/],
+    ]) {
+        assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && why.test(err.message), JSON.stringify(env));
+    }
+});

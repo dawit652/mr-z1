@@ -1,7 +1,12 @@
-# Copy to proxies.txt and set PROXY_MODE in proxy.env (see deploy/README.md).
+# Copy to proxies.txt and list "proxies" in ADDRESSES in proxy.env (or set PROXY_MODE) - see deploy/README.md.
 # One proxy per line: http://user:password@host:port   (https:// works too; SOCKS does not)
 # Lines starting with # are ignored, and "  # note" after a proxy is allowed.
 # Special characters in user or password must be URL-encoded:  @ -> %40   : -> %3A   # -> %23   / -> %2F
 #
 # http://user:password@203.0.113.10:8000
 # http://user:password@203.0.113.11:8000   # backup provider
+#
+# A rotating gateway: {session} where the provider's sticky-session id goes. Each new id is a new exit address, so when
+# the site refuses one, a fresh one takes over at once. The syntax around {session} is the provider's, e.g.:
+# http://customer-USER-sessid-{session}:PASSWORD@gate.provider.example:7777
+# http://USER-session-{session}:PASSWORD@gw.provider.example:8000

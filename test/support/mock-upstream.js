@@ -28,9 +28,21 @@ const fixture = (i, status) => ({
 });
 
 const hasClearance = (req) => /(^|;\s*)cf_clearance=/.test(req.headers.cookie || '');
+const remote = (req) => String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+// narobet.bet's ban page (11 Dec 2026): a plain 403 for every request from a banned address, pages and API alike.
+const BAN_PAGE = '<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1></center>\r\n</body>\r\n</html>\r\n';
 
-export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], proxyAuth = 'user:pass' }) {
+// Exit addresses: each forward proxy sends from 127.0.0.<11 + its index>; the rotating gateway from 127.0.1.<n>, a new n
+// for each session id it sees - like a provider's sticky sessions. The site tells them apart by remote address.
+export const proxyExitAddress = (index) => `127.0.0.${11 + index}`;
+
+export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], gatewayPort = null, proxyAuth = 'user:pass' }) {
     const state = {
+        banned: new Set(),     // remote addresses (or prefixes ending in ".") the site answers with its 403 ban page
+        refused: {},           // remote address -> requests answered with the ban page
+        servedFrom: {},        // remote address -> API calls answered (not refused)
+        lastFrom: null,        // remote address of the latest API call answered
+        gateway: { port: gatewayPort, requests: 0, sessions: new Map() }, // session id -> exit address
         apiMode: 'ok',         // ok | block403 | block429
         pageMode: 'ok',        // ok | block403: every page (not /api/) answers 403 "Access denied", like a site refusing a client
         hits: {},              // "path?query" -> API calls received (on either port)
@@ -42,6 +54,16 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
     };
     const servers = [];
+
+    /** Answers with the ban page when the request comes from a banned address; true when it did. */
+    function refusedBan(req, res) {
+        const from = remote(req);
+        if (![...state.banned].some((b) => (b.endsWith('.') ? from.startsWith(b) : from === b))) return false;
+        state.refused[from] = (state.refused[from] || 0) + 1;
+        res.writeHead(403, { 'content-type': 'text/html' });
+        res.end(BAN_PAGE);
+        return true;
+    }
 
     // The API. CORS for any origin, without credentials (cross-origin calls must not send cookies).
     function serveApi(req, res, url) {
@@ -55,8 +77,11 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         state.hits[key] = (state.hits[key] || 0) + 1;
         (state.hitTimes[key] ??= []).push(Date.now());
         if (hasClearance(req)) state.withClearance[key] = (state.withClearance[key] || 0) + 1;
+        if (refusedBan(req, res)) return undefined;
         if (state.apiMode === 'block403') return send(403, { error: 'Forbidden' });
         if (state.apiMode === 'block429') return send(429, { error: 'Too many requests' });
+        state.servedFrom[remote(req)] = (state.servedFrom[remote(req)] || 0) + 1;
+        state.lastFrom = remote(req);
         switch (url.pathname) {
             case '/api/sports/fixtures': {
                 const status = url.searchParams.get('status') || 'SCHEDULED';
@@ -77,6 +102,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         const url = new URL(req.url, 'http://x');
         if (url.pathname.startsWith('/api/')) return serveApi(req, res, url);
         state.pageHits[url.pathname] = (state.pageHits[url.pathname] || 0) + 1;
+        if (refusedBan(req, res)) return undefined;
         if (state.pageMode === 'block403') {
             res.writeHead(403, { 'content-type': 'text/html' });
             return res.end('<html><head><title>Access denied</title></head><body>Too many requests from your address.</body></html>');
@@ -109,8 +135,33 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     })]);
 
     // Forward proxies for plain http:// targets. Every hostname maps to 127.0.0.1 (e.g. narobet.test).
+    /** Sends a proxied request on to the site from `localAddress`. */
+    function forward(req, res, localAddress) {
+        let target;
+        try {
+            target = new URL(req.url);
+        } catch {
+            res.writeHead(400);
+            return res.end();
+        }
+        const headers = { ...req.headers };
+        delete headers['proxy-authorization'];
+        delete headers['proxy-connection'];
+        const out = http.request({
+            host: '127.0.0.1', port: target.port || 80, localAddress, path: target.pathname + target.search, method: req.method, headers,
+        }, (answer) => {
+            res.writeHead(answer.statusCode, answer.headers);
+            answer.pipe(res);
+        });
+        out.on('error', () => {
+            if (!res.headersSent) res.writeHead(502);
+            res.end();
+        });
+        req.pipe(out);
+        return undefined;
+    }
     const expectedAuth = `Basic ${Buffer.from(proxyAuth).toString('base64')}`;
-    for (const proxy of state.proxies) {
+    state.proxies.forEach((proxy, index) => {
         servers.push([proxy.port, http.createServer((req, res) => {
             proxy.requests++;
             if (proxy.mode === 'dead') return req.socket.destroy();
@@ -118,25 +169,25 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
                 res.writeHead(407, { 'proxy-authenticate': 'Basic realm="mock"' });
                 return res.end();
             }
-            let target;
-            try {
-                target = new URL(req.url);
-            } catch {
-                res.writeHead(400);
+            return forward(req, res, proxyExitAddress(index));
+        })]);
+    });
+
+    // A rotating gateway: logins "user-<session>" with the password of proxyAuth; each new session leaves from an
+    // address of its own, and keeps it.
+    if (gatewayPort) {
+        const [, password] = proxyAuth.split(':');
+        servers.push([gatewayPort, http.createServer((req, res) => {
+            state.gateway.requests++;
+            const login = /^Basic (.+)$/.exec(req.headers['proxy-authorization'] || '');
+            const [user, pass] = login ? Buffer.from(login[1], 'base64').toString().split(':') : [];
+            const session = /^user-([a-z0-9]+)$/.exec(user || '')?.[1];
+            if (!session || pass !== password) {
+                res.writeHead(407, { 'proxy-authenticate': 'Basic realm="mock-gateway"' });
                 return res.end();
             }
-            const headers = { ...req.headers };
-            delete headers['proxy-authorization'];
-            delete headers['proxy-connection'];
-            const forward = http.request({ host: '127.0.0.1', port: target.port || 80, path: target.pathname + target.search, method: req.method, headers }, (answer) => {
-                res.writeHead(answer.statusCode, answer.headers);
-                answer.pipe(res);
-            });
-            forward.on('error', () => {
-                if (!res.headersSent) res.writeHead(502);
-                res.end();
-            });
-            req.pipe(forward);
+            if (!state.gateway.sessions.has(session)) state.gateway.sessions.set(session, `127.0.1.${state.gateway.sessions.size + 1}`);
+            return forward(req, res, state.gateway.sessions.get(session));
         })]);
     }
 
@@ -155,6 +206,10 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setApiMode: (mode) => { state.apiMode = mode; },
         setPageMode: (mode) => { state.pageMode = mode; },
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },
+        ban: (...addresses) => { for (const a of addresses) state.banned.add(a); },
+        unban: (...addresses) => { for (const a of addresses.length ? addresses : [...state.banned]) state.banned.delete(a); },
+        refused: (address) => state.refused[address] || 0,
+        servedFrom: (address) => state.servedFrom[address] || 0,
         hits: (key) => state.hits[key] || 0,
         times: (key) => state.hitTimes[key] || [],
         withClearance: (key) => state.withClearance[key] || 0,
